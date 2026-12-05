@@ -1,0 +1,2905 @@
+---
+output:
+  pdf_document:
+    number_sections: true
+  html_document:
+    df_print: paged
+header-includes: |
+  ```{=latex}
+  \usepackage{booktabs}
+  \usepackage{float}
+  \usepackage{array}
+  \newcolumntype{L}[1]{>{\raggedright\arraybackslash}p{#1}}
+  ```
+---
+
+\begin{titlepage}
+\centering
+\vspace*{1.5cm}
+{\large THE UNIVERSITY OF HONG KONG\par}
+\vspace{0.2cm}
+{\large HKU Business School\par}
+\vspace{1.2cm}
+{\normalsize ACCT 3112 Accounting Data Management and Analytics\par}
+\vspace{0.2cm}
+{\normalsize Final Project Report\par}
+\vspace{2cm}
+{\LARGE\bfseries Internal Control Weaknesses, Financial Restatements, and Reporting Quality\par}
+\vspace{0.6cm}
+{\large Evidence from Earnings Management, Analyst Forecasts, and Market Reactions\par}
+\vspace{2cm}
+{\large\bfseries Group 67\par}
+\vspace{0.4cm}
+\begin{tabular}{ll}
+\toprule
+Name & UID \\
+\midrule
+Ng Cheuk Hang & 3036238976 \\
+Seto Kam Cheung & 3036239384 \\
+Au Ho Lam & 3036239413 \\
+\bottomrule
+\end{tabular}
+\vfill
+{\normalsize Instructor: Professor Doyeon Kim\par}
+\vspace{0.2cm}
+{\normalsize Submission date: 1 December 2026\par}
+\vspace{0.6cm}
+{\small Data: Audit Analytics, Compustat, I/B/E/S and CRSP, accessed through Wharton Research Data Services (WRDS)\par}
+\end{titlepage}
+
+\pagenumbering{roman}
+\setcounter{tocdepth}{2}
+\tableofcontents
+
+\newpage
+\listoftables
+\listoffigures
+
+\newpage
+\pagenumbering{arabic}
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = FALSE,
+  message = FALSE,
+  warning = FALSE,
+  fig.align = "center",
+  fig.pos = "H",
+  fig.width = 7,
+  fig.height = 3.5
+)
+```
+
+```{r packages, include=FALSE}
+
+library(DBI)
+library(RPostgres)
+library(dbplyr)
+library(rsample)
+library(tidyverse)
+library(lubridate)
+library(knitr)
+library(broom)
+library(stargazer)
+
+```
+
+```{r, eval=FALSE, echo=FALSE}
+wrds <-
+dbConnect(
+Postgres(),
+host = 'wrds-pgdata.wharton.upenn.edu',
+port = 9737,
+sslmode = 'require',
+dbname = 'wrds',
+user = 'YOUR_WRDS_USERNAME',
+password = 'YOUR_WRDS_PASSWORD'
+)
+```
+
+```{r, eval=FALSE, echo=FALSE}
+comp <-
+  wrds %>%
+  tbl(in_schema('comp','funda')) %>%
+  filter(
+    fyear >= 2011,
+    fyear <= 2022,
+    indfmt == 'INDL',
+    datafmt == 'STD',
+    consol == 'C',
+    popsrc == 'D'
+  ) %>%
+  select(
+    gvkey, tic, cusip, datadate, fyear, fyr, sich,
+    at, sale, rect, ppegt, ppent, lt, ceq, ib, ni, oancf,
+    xidoc, dltt, dlc, csho, prcc_f, epspx
+  ) %>%
+  collect
+
+
+company <-
+  wrds %>%
+  tbl(in_schema('comp','company')) %>%
+  select(gvkey, cik, sic, conm, fic, loc) %>%
+  collect
+
+comp %>% saveRDS('comp.rds')
+company %>% saveRDS('company.rds')
+```
+
+```{r, eval=FALSE, echo=FALSE}
+msf <-
+  wrds %>%
+  tbl(in_schema('crsp','msf')) %>%
+  filter(
+    date >= as.Date('2011-01-01'),
+    date <= as.Date('2023-12-31')
+  ) %>%
+  select(permno, date, ret, prc, shrout) %>%
+  collect
+
+link.table <-
+  wrds %>%
+  tbl(in_schema('crsp','ccmxpf_lnkhist')) %>%
+  filter(
+    linktype %in% c('LC','LU','LS'),
+    linkprim %in% c('C','P')
+  ) %>%
+  mutate(
+    linkenddt =
+      ifelse(
+        is.na(linkenddt), max(linkenddt, na.rm = TRUE), linkenddt
+      )
+  ) %>%
+  rename(permno = lpermno) %>%
+  select(gvkey, permno, linkdt, linkenddt) %>%
+  collect
+
+msf %>% saveRDS('msf.rds')
+link.table %>% saveRDS('link_table.rds')
+```
+
+```{r, eval=FALSE, echo=FALSE}
+dbGetQuery(wrds, "
+  SELECT table_name FROM information_schema.tables
+  WHERE table_schema = 'audit_audit_comp'
+  ORDER BY table_name")
+
+sox404 <-
+  wrds %>%
+  tbl(in_schema('audit_audit_comp',
+                'feed11_sox_404_internal_controls')) %>%
+  collect()
+
+restate <-
+  wrds %>%
+  tbl(in_schema('audit_audit_comp',
+                'feed39_financial_restatements')) %>%
+  collect()
+
+auditfee <-
+  wrds %>%
+  tbl(in_schema('audit_audit_comp',
+                'feed03_audit_fees')) %>%
+  collect()
+
+audchange <-
+  wrds %>%
+  tbl(in_schema('audit_audit_comp',
+                'feed02_auditor_changes')) %>%
+  collect()
+
+saveRDS(sox404, "aa_sox404.rds")
+saveRDS(restate, "aa_restate.rds")
+saveRDS(auditfee, "aa_auditfee.rds")
+saveRDS(audchange, "aa_audchange.rds")
+
+
+names(sox404)
+names(restate)
+names(auditfee)
+names(audchange)
+```
+
+```{r, eval=FALSE, echo=FALSE}
+# Consensus EPS forecasts, annual (fpi = '1' = current fiscal year)
+ibes.sum <-
+  wrds %>%
+  tbl(in_schema('ibes','statsumu_epsus')) %>%
+  filter(
+    measure == 'EPS',
+    fiscalp == 'ANN',
+    fpi == '1',
+    fpedats >= as.Date('2012-01-01'),
+    fpedats <= as.Date('2023-12-31')
+  ) %>%
+  select(ticker, cusip, statpers, fpedats, numest, meanest, medest, stdev) %>%
+  collect
+
+# Actual EPS
+ibes.act <-
+  wrds %>%
+  tbl(in_schema('ibes','actu_epsus')) %>%
+  filter(
+    measure == 'EPS',
+    pdicity == 'ANN',
+    pends >= as.Date('2012-01-01'),
+    pends <= as.Date('2023-12-31')
+  ) %>%
+  select(ticker, pends, anndats, value) %>%
+  collect
+
+# I/B/E/S ticker -> CRSP permno link
+ibes.link <-
+  wrds %>%
+  tbl(in_schema('wrdsapps_link_crsp_ibes','ibcrsphist')) %>%
+  filter(score <= 2) %>%
+  select(ticker, permno, sdate, edate, score) %>%
+  collect
+
+ibes.sum %>% saveRDS('ibes_sum.rds')
+ibes.act %>% saveRDS('ibes_act.rds')
+ibes.link %>% saveRDS('ibes_link.rds')
+```
+
+
+
+```{r, include=FALSE}
+comp       <- readRDS('comp.rds')
+company    <- readRDS('company.rds')
+msf        <- readRDS('msf.rds')
+link.table <- readRDS('link_table.rds')
+sox404     <- readRDS('aa_sox404.rds')
+restate    <- readRDS('aa_restate.rds')
+auditfee   <- readRDS('aa_auditfee.rds')
+audchange  <- readRDS('aa_audchange.rds')
+ibes.sum   <- readRDS('ibes_sum.rds')
+ibes.act   <- readRDS('ibes_act.rds')
+ibes.link  <- readRDS('ibes_link.rds')
+
+```
+
+# Introduction
+
+Reliable financial reporting supports investors' capital allocation decisions; however, reporting failures remain common. Two signals of such failures are material weaknesses in internal control over financial reporting and financial restatements, which reveal different information. A material weakness indicates a reasonable possibility that a material misstatement will not be prevented or detected in time, serving as a forward-looking warning about the reporting process. A restatement corrects previously reported information and therefore serves as a backward-looking confirmation that earlier figures were misstated. Since the two indicators capture different aspects of reporting quality, their consequences may differ.
+
+Beyond their implications for financial statement reliability, weak internal controls and financial restatements can also affect external users of financial information. For example, they can reduce how well reported earnings reflect firm performance, make earnings harder for analysts to forecast, and influence how investors value firms when a restatement is formally announced. This report therefore examines financial reporting quality from three complementary perspectives: the reliability of reported earnings, the usefulness of financial information to analysts, and the market's response to formal non-reliance announcements.
+
+We use data from Audit Analytics, Compustat, I/B/E/S and CRSP, accessed through Wharton Research Data Services (WRDS). Our sample covers U.S. firms from 2012 to 2022. We address three research questions:
+
+1. **RQ1:** Do firms with material weaknesses or restated financial
+   statements show more signs of earnings management?
+2. **RQ2:** Do analysts have a harder time forecasting earnings for
+   these firms?
+3. **RQ3:** How do stocks react around Form 8-K Item 4.02
+   non-reliance filings?
+   
+
+\newpage
+
+# RQ1: Earnings Management
+
+Do firms with material weaknesses or restated financial statements
+show more signs of earnings management?
+
+## Hypotheses
+
+A material weakness means that a firm has deficient control in preventing or detecting a misstatement in time. This may cause more errors and management misjudgment in accrual estimates. According to Doyle et al. (2007), firms with material weaknesses have accruals that are harder to explain. A restatement shows that previously reported numbers were wrong, so the restated periods are also likely to contain accruals that differ from what a standard accrual model predicts. We use absolute discretionary accruals to measure signs of earnings management and test two hypotheses:
+
+* **H1a:** Firm-years with a material weakness have larger absolute discretionary accruals than other firm-years.
+* **H1b:** Firm-years affected by a restatement have larger absolute discretionary accruals than other firm-years.
+
+## Data and sample
+
+### Compustat firm-year dataset
+
+To prepare the firm-year dataset,We kept only firms incorporated in the United States, based on the country code in the Compustat company file. Also, we removed duplicate firm-year observations from Compustat by identifying multiple records with the same GVKEY and fiscal year. For example, some firm-years appeared more than once, and they had different financial information. In most cases, one of them contained numerous missing values. When dealing with the duplicates, we kept the record that contained positive total assets and removed the others( We are keeping that because Observations with positive total assets generally included the accounting variables required for the analysis). We then merged the Compustat data with the company dataset using GVKEY, so that each firm-year observation contained both financial statement information and company identifiers. Afterwards, variables including firm size, return on assets (ROA), leverage, and total accruals were created for further analysis.
+
+Firm size was measured as:
+
+$$\text{Firm Size} = \ln(\text{Total Assets})$$
+
+Return on assets (ROA) was measured as:
+
+$$ROA = \frac{\text{Income Before Extraordinary Items}}
+{\text{Total Assets}}$$
+
+Leverage was measured as:
+
+$$\text{Leverage} = \frac{\text{Total Liabilities}}
+{\text{Total Assets}}$$
+
+Total accruals were measured as:
+
+$$\text{Total Accruals} =
+\frac{\text{Income Before Extraordinary Items} -
+\text{Operating Cash Flow}}
+{\text{Lagged Total Assets}}$$
+
+In our analysis, lagged total assets were used because they represent firm size at the beginning of the fiscal year, which is not affected by current-year earnings and accruals.
+
+```{r prepare-compustat, include=FALSE}
+company.clean <- company %>%
+  distinct()
+
+company.duplicates <- company.clean %>%
+  count(gvkey) %>%
+  filter(n > 1)
+
+comp.clean <- comp %>%
+  distinct() %>%
+  group_by(gvkey, fyear) %>%
+  filter(
+    n() == 1 |
+      (sum(!is.na(at) & at > 0) == 1 & !is.na(at) & at > 0)
+  ) %>%
+  ungroup()
+
+comp.omitted <- comp %>%
+  select(gvkey, fyear) %>%
+  distinct() %>%
+  anti_join(
+    comp.clean %>% select(gvkey, fyear),
+    by = c("gvkey", "fyear")
+  )
+
+comp.duplicates <- comp.clean %>%
+  count(gvkey, fyear) %>%
+  filter(n > 1)
+
+comp.fy <- comp.clean %>%
+  left_join(company.clean, by = "gvkey") %>%
+  filter(fic == "USA") %>%
+  arrange(gvkey, fyear) %>%
+  group_by(gvkey) %>%
+  mutate(
+    previous_fyear = lag(fyear),
+    at_lag = ifelse(
+      fyear == previous_fyear + 1,
+      lag(at),
+      NA_real_
+    )
+  ) %>%
+  ungroup() %>%
+  mutate(
+    size = log(ifelse(at > 0, at, NA_real_)),
+    roa = ib / ifelse(at > 0, at, NA_real_),
+    leverage = lt / ifelse(at > 0, at, NA_real_),
+    total_accruals =
+      (ib - oancf) / ifelse(at_lag > 0, at_lag, NA_real_)
+  ) %>%
+  filter(fyear >= 2012, fyear <= 2022)
+
+restate.periods <- restate %>%
+  select(
+    restatement_notification_key,
+    company_fkey,
+    res_begin_date,
+    res_end_date,
+    restatement_type
+  )
+```
+
+### Restatement indicator
+
+We matched the cleaned Compustat firm-year dataset with restatement records using company identifiers and the fiscal periods affected by each restatement. The definition of a restatement firm-year is the period that is affected by the restatement and would be revised later, not the announcement year. When it is a qualifying restatement, it is assigned a value of 1, 0 otherwise. We assigned firm-years with missing company identifiers a missing value (NA) because there is no reliable match. This allows us to compare the reporting characteristics between restatement firm-years and non-restatement firm-years.
+
+
+```{r build-restatement-indicator, include=FALSE}
+firm.years <- comp.fy %>%
+  mutate(cik_id = as.numeric(cik))
+
+restatement.flags <- firm.years %>%
+  select(gvkey, fyear, datadate, cik_id) %>%
+  filter(!is.na(cik_id), cik_id > 0) %>%
+  inner_join(
+    restate.periods %>%
+      filter(grepl("^Restatement", restatement_type)) %>%
+      mutate(cik_id = as.numeric(company_fkey)) %>%
+      filter(!is.na(cik_id), cik_id > 0) %>%
+      select(cik_id, res_begin_date, res_end_date),
+    by = "cik_id"
+  ) %>%
+  filter(
+    datadate >= res_begin_date,
+    datadate <= res_end_date
+  ) %>%
+  select(gvkey, fyear) %>%
+  distinct() %>%
+  mutate(restatement = 1)
+
+firm.year <- firm.years %>%
+  left_join(
+    restatement.flags,
+    by = c("gvkey", "fyear")
+  ) %>%
+  mutate(
+    restatement = ifelse(
+      is.na(cik_id) | cik_id <= 0,
+      NA_real_,
+      ifelse(is.na(restatement), 0, restatement)
+    )
+  )
+```
+
+### Material weakness indicator
+
+We matched the auditor assessments from Audit Analytics with firm-year observations using company identifiers and fiscal year-end dates. We defined the firm-year as having a material weakness when the auditor concluded that the company's internal controls over financial reporting were ineffective. When internal controls are ineffective, it is assigned a value of 1, and 0 when the auditor concluded they were effective. Firm-years without an auditor assessment, or with missing company identifiers, are assigned a missing value (NA) because there is no reliable match. When multiple auditor assessments existed for the same company-year and they were contradictory, they are assigned a missing value (NA). This approach enables us to examine whether firms with material weaknesses exhibit reporting characteristics differently.
+
+```{r build-icw, include=FALSE}
+icw.flags <- sox404%>%
+  filter(
+    ic_op_type %in% c("a", "A"),
+    is_nth_restate == 0,
+    ic_is_effective %in% c("N", "n", "Y", "y")
+  ) %>%
+  mutate(
+    cik_id = as.numeric(company_fkey),
+    datadate = as.Date(fye_ic_op),
+    ICW = ifelse(
+      ic_is_effective %in% c("N", "n"),
+      1,
+      0
+    )
+  ) %>%
+  filter(
+    !is.na(cik_id),
+    cik_id > 0,
+    !is.na(datadate)
+  ) %>%
+  group_by(cik_id, datadate) %>%
+  summarise(
+    ICW = ifelse(
+      min(ICW) == max(ICW),
+      min(ICW),
+      NA_real_
+    ),
+    .groups = "drop"
+  )
+
+firm.year.icw <- firm.year %>%
+  left_join(
+    icw.flags,
+    by = c("cik_id", "datadate")
+  )
+
+indicator.duplicates <- firm.year.icw %>%
+  count(gvkey, fyear) %>%
+  filter(n > 1)
+
+```
+
+### Estimation sample
+
+As mentioned, we calculated total accruals as income before extraordinary items minus operating cash flow, scaled by lagged total assets. The changes in receivables and sales are only calculated when the previous data is available. Hence, non-consecutive observations were not treated as valid year-to-year changes. The firm-year dataset was then merged with the material weakness and restatement indicators constructed in the previous section. 
+
+Next, we assigned two-digit industry groups to the companies based on their SIC codes. Financial firms and utilities were excluded because of their financial composition and accounting practices. For example, banks have a very large amount of liabilities, but this is normal business operations. Utilities' accrual-generating process is often different from that of ordinary firms.
+
+
+To improve the reliability of the accrual model, observations were required to have positive lagged total assets and non-missing values for all variables used in the estimation process. Observations with total accruals greater than 1 or smaller than -1 were excluded because such values may disproportionately influence the accrual model. Moreover, the group is required to have at least ten observations such that there is a sufficient number of firms for estimation.
+
+The expected-accrual estimation sample doesn’t require material weaknesses and restatement indicators. They are needed at a later regression stage.
+
+```{r prepare-rq1-estimation-sample, include=FALSE}
+accrual.changes <- comp.clean %>%
+  arrange(gvkey, fyear) %>%
+  group_by(gvkey) %>%
+  mutate(
+    sales_change = ifelse(
+      fyear == lag(fyear) + 1,
+      sale - lag(sale),
+      NA_real_
+    ),
+    receivables_change = ifelse(
+      fyear == lag(fyear) + 1,
+      rect - lag(rect),
+      NA_real_
+    )
+  ) %>%
+  ungroup() %>%
+  select(
+    gvkey, fyear,
+    sales_change, receivables_change
+  )
+
+rq1.inputs <- firm.year.icw %>%
+  left_join(
+    accrual.changes,
+    by = c("gvkey", "fyear")
+  )
+
+rq1.screened <- rq1.inputs %>%
+  mutate(
+    sic_current = as.numeric(sich),
+    sic_company = as.numeric(sic),
+    sic_code = ifelse(
+      !is.na(sic_current) & sic_current > 0,
+      sic_current,
+      sic_company
+    ),
+    industry2 = as.integer(sic_code / 100)
+  ) %>%
+  filter(
+    !is.na(sic_code),
+    sic_code >= 100,
+    sic_code <= 9999,
+    !(sic_code >= 4900 & sic_code <= 4999),
+    !(sic_code >= 6000 & sic_code <= 6999),
+    !is.na(at_lag),
+    at_lag > 0,
+    !is.na(total_accruals),
+    total_accruals >= -1,
+    total_accruals <= 1,
+    !is.na(sales_change),
+    !is.na(receivables_change),
+    !is.na(ppegt)
+  )
+
+rq1.estimation <- rq1.screened %>%
+  group_by(industry2, fyear) %>%
+  filter(n() >= 10) %>%
+  ungroup()
+```
+
+```{r calculate-discretionary-accruals, include=FALSE}
+rq1.scaled <- rq1.estimation %>%
+  mutate(
+    inv_assets = 1 / at_lag,
+    sales_scaled = sales_change / at_lag,
+    receivables_scaled = receivables_change / at_lag,
+    ppe_scaled = ppegt / at_lag
+  )
+
+rq1.models <- rq1.scaled %>%
+  group_by(industry2, fyear) %>%
+  nest() %>%
+  mutate(
+    accrual.fit = map(
+      data,
+      ~ lm(
+        total_accruals ~
+          inv_assets + sales_scaled + ppe_scaled - 1,
+        data = .
+      )
+    ),
+    coefficients = map(accrual.fit, broom::tidy)
+  )
+
+rq1.model.problems <- rq1.models %>%
+  select(industry2, fyear, coefficients) %>%
+  unnest(coefficients) %>%
+  filter(is.na(estimate)) %>%
+  ungroup()
+
+rq1.model.problems
+
+rq1.predictions <- rq1.models %>%
+  mutate(
+    scored = map(data, ~ {
+      group.data <- .
+
+      group.model <- lm(
+        total_accruals ~
+          inv_assets + sales_scaled + ppe_scaled - 1,
+        data = group.data
+      )
+
+      prediction.data <- group.data %>%
+        mutate(
+          sales_scaled = sales_scaled - receivables_scaled
+        )
+
+      group.data %>%
+        mutate(
+          expected_accruals = predict(
+            group.model,
+            newdata = prediction.data
+          )
+        )
+    })
+  )
+
+rq1.accruals <- rq1.predictions %>%
+  select(industry2, fyear, scored) %>%
+  unnest(scored) %>%
+  ungroup() %>%
+  mutate(
+    discretionary_accruals =
+      total_accruals - expected_accruals,
+    abs_discretionary_accruals =
+      abs(discretionary_accruals)
+  )
+```
+
+```{r prepare-rq1-model-data, include=FALSE}
+rq1.regression <- rq1.accruals %>%
+  mutate(
+    sales_prior = sale - sales_change,
+    sales_growth =
+      sales_change /
+      ifelse(sales_prior > 0, sales_prior, NA),
+    loss = ifelse(ib < 0, 1, 0)
+  ) %>%
+  filter(
+    !is.na(abs_discretionary_accruals),
+    !is.na(ICW),
+    !is.na(restatement),
+    !is.na(size),
+    !is.na(leverage),
+    !is.na(roa),
+    !is.na(sales_growth),
+    !is.na(loss)
+  )
+
+size_lower <- as.numeric(
+  quantile(rq1.regression$size, 0.01, na.rm = TRUE)
+)
+
+size_upper <- as.numeric(
+  quantile(rq1.regression$size, 0.99, na.rm = TRUE)
+)
+
+leverage_lower <- as.numeric(
+  quantile(rq1.regression$leverage, 0.01, na.rm = TRUE)
+)
+
+leverage_upper <- as.numeric(
+  quantile(rq1.regression$leverage, 0.99, na.rm = TRUE)
+)
+
+growth_lower <- as.numeric(
+  quantile(rq1.regression$sales_growth, 0.01, na.rm = TRUE)
+)
+
+growth_upper <- as.numeric(
+  quantile(rq1.regression$sales_growth, 0.99, na.rm = TRUE)
+)
+
+roa_lower <- as.numeric(
+  quantile(rq1.regression$roa, 0.01, na.rm = TRUE)
+)
+
+roa_upper <- as.numeric(
+  quantile(rq1.regression$roa, 0.99, na.rm = TRUE)
+)
+
+rq1.model.data <- rq1.regression %>%
+  ungroup() %>%
+  mutate(
+    size_w = size,
+    leverage_w = leverage,
+    sales_growth_w = sales_growth,
+    roa_w = roa
+  )
+
+rq1.model.data <- rq1.model.data %>%
+  mutate(
+    size_w = ifelse(
+      size_w < size_lower,
+      size_lower,
+      size_w
+    ),
+    leverage_w = ifelse(
+      leverage_w < leverage_lower,
+      leverage_lower,
+      leverage_w
+    ),
+    sales_growth_w = ifelse(
+      sales_growth_w < growth_lower,
+      growth_lower,
+      sales_growth_w
+    ),
+    roa_w = ifelse(
+      roa_w < roa_lower,
+      roa_lower,
+      roa_w
+    )
+  )
+
+rq1.model.data <- rq1.model.data %>%
+  mutate(
+    size_w = ifelse(
+      size_w > size_upper,
+      size_upper,
+      size_w
+    ),
+    leverage_w = ifelse(
+      leverage_w > leverage_upper,
+      leverage_upper,
+      leverage_w
+    ),
+    sales_growth_w = ifelse(
+      sales_growth_w > growth_upper,
+      growth_upper,
+      sales_growth_w
+    ),
+    roa_w = ifelse(
+      roa_w > roa_upper,
+      roa_upper,
+      roa_w
+    )
+  )
+
+```
+
+### Sample selection
+
+We use the larger sample to estimate expected accruals. The three regressions use the smaller complete-case sample, in which every firm-year has both reporting indicators and all other variables.
+
+```{r rq1-sample-selection}
+rq1.sample.flow <- data.frame(
+  Stage = c(
+    "U.S.-incorporated Compustat firm-years, 2012–2022, after duplicate resolution",
+    "After industry, accrual-input and scaled-accrual screens",
+    "After requiring at least 10 observations per industry-year",
+    "With a usable discretionary-accrual outcome",
+    "With both reporting indicators",
+    "With complete regression controls"
+  ),
+  Firm_years = c(
+    nrow(comp.fy),
+    nrow(rq1.screened),
+    nrow(rq1.estimation),
+    sum(!is.na(rq1.accruals$abs_discretionary_accruals)),
+    nrow(
+      rq1.accruals %>%
+        filter(
+          !is.na(abs_discretionary_accruals),
+          !is.na(ICW),
+          !is.na(restatement)
+        )
+    ),
+    nrow(rq1.model.data)
+  )
+)
+
+kable(
+  rq1.sample.flow,
+  format = "latex",
+  booktabs = TRUE,
+  linesep = "",
+  position = "H",
+  col.names = c("Sample-selection stage", "Firm-years"),
+  caption = "RQ1: Sample selection",
+  align = c("L{11cm}", "r"),
+  format.args = list(big.mark = ",")
+)
+```
+
+### Sample composition
+
+The below table divides the regression sample into four groups. All observations in this table have both indicators observed. As mentioned, firm-years with a missing indicator were excluded, not treated as having no weakness or restatement.
+
+```{r rq1-sample-groups}
+rq1.group.counts <- rq1.model.data %>%
+  mutate(
+    ICW_group = ifelse(ICW == 1, "Yes", "No"),
+    Restatement_group = ifelse(
+      restatement == 1, "Yes", "No"
+    )
+  ) %>%
+  count(ICW_group, Restatement_group) %>%
+  mutate(
+    Share = 100 * n / sum(n)
+  )
+
+kable(
+  rq1.group.counts,
+  format = "latex",
+  booktabs = TRUE,
+  linesep = "",
+  position = "H",
+  col.names = c(
+    "Material weakness",
+    "Restatement",
+    "Firm-years",
+    "Share (%)"
+  ),
+  digits = 2,
+  caption = "RQ1: Regression sample by reporting indicator",
+  align = c("l", "l", "r", "r"),
+  format.args = list(big.mark = ",")
+)
+```
+
+## Method
+
+### Discretionary accruals
+
+We used map() to estimate a separate accrual model for each industry-year group and checked the resulting coefficients for missing estimates. When predicting expected accruals, we adjust changes in sales for changes in receivables. This adjustment was applied only at the prediction stage, not when estimating the coefficients.
+
+Absolute discretionary accruals equal the absolute difference between observed total accruals and predicted expected accruals. The positivity or negativity is not concerned. The larger value indicates a greater difference from expected accruals. This measure may suggest earnings management, but it does not prove that the company deliberately manipulated its earnings.
+
+### Control variables
+
+To prepare the regression dataset, we first calculated prior-year sales using the sales changes and current sales amount. We are only calculating sales growth when prior-year sales were positive, because dividing by zero or negative sales would not show meaningful growth.
+
+We also created a loss indicator for firm-years with negative income before extraordinary items.  We then kept only the firm-years that had all the information the regressions needed; firm-years with NAs are excluded. Moreover, a 1st and 99th percentiles cap were put in firm size, leverage, and sales growth, and ROA. Thus, values that lie outside these limits were replaced with the nearest limit. Again, this reduces the influence of extreme values without deleting observations. We used the same cutoffs for all firms and years, based on the whole regression sample.
+
+### Treatment of extreme values
+
+The following table reports the lower and upper capping thresholds in above discussion:
+
+```{r rq1-cutoffs}
+rq1.control.cutoffs <- data.frame(
+  Variable = c("Firm size", "Leverage", "Sales growth", "ROA"),
+  Lower = c(
+    as.numeric(quantile(rq1.regression$size, 0.01)),
+    as.numeric(quantile(rq1.regression$leverage, 0.01)),
+    as.numeric(quantile(rq1.regression$sales_growth, 0.01)),
+    as.numeric(quantile(rq1.regression$roa, 0.01))
+  ),
+  Upper = c(
+    as.numeric(quantile(rq1.regression$size, 0.99)),
+    as.numeric(quantile(rq1.regression$leverage, 0.99)),
+    as.numeric(quantile(rq1.regression$sales_growth, 0.99)),
+    as.numeric(quantile(rq1.regression$roa, 0.99))
+  )
+)
+
+kable(
+  rq1.control.cutoffs,
+  format = "latex",
+  booktabs = TRUE,
+  linesep = "",
+  position = "H",
+  col.names = c(
+    "Control",
+    "1st percentile",
+    "99th percentile"
+  ),
+  digits = 4,
+  caption = "RQ1: Capping thresholds for continuous regression controls",
+  align = c("l", "r", "r")
+)
+```
+
+### Regression model
+
+We estimate three regressions of absolute discretionary accruals: one with ICW, one with restatement, and one with both indicators. All models share the same sample and include controls for size, leverage, sales growth, losses, and ROA, together with industry and year effects. 
+
+$$|\text{DA}_{i,t}| = \alpha + \beta_1 \text{ICW}_{i,t} + \beta_2 \text{RESTATE}_{i,t} + \sum_{k} \gamma_k \text{Control}_{k,i,t} + \mu_{\text{ind}} + \lambda_t + \varepsilon_{i,t}$$
+where:
+
+- $|\text{DA}_{i,t}|$ = absolute discretionary accruals of firm $i$ in year $t$
+- $\text{ICW}_{i,t}$ = material weakness indicator
+- $\text{RESTATE}_{i,t}$ = restatement indicator
+- $\text{Control}_{k,i,t}$ = firm size, leverage, sales growth, loss and ROA
+- $\mu_{\text{ind}}$ = industry fixed effects (2-digit SIC)
+- $\lambda_t$ = year fixed effects
+- $\varepsilon_{i,t}$ = error term
+
+The regression results table reports conventional standard errors. The reporting-indicator table and graph use a firm-cluster bootstrap: we resample whole firms with replacement 300 times, re-estimate the models each time, and use the spread of the estimates to measure uncertainty. This addresses the concern of the same firm appearing in several years (17,480 firm-years from 3,130 distinct firms).
+
+```{r, include=FALSE}
+rq1.m1 <- lm(
+  abs_discretionary_accruals ~
+    ICW + size_w + leverage_w + sales_growth_w + loss + roa_w +
+    as.factor(industry2) + as.factor(fyear),
+  data = rq1.model.data
+)
+
+rq1.m2 <- lm(
+  abs_discretionary_accruals ~
+    restatement + size_w + leverage_w + sales_growth_w + loss + roa_w +
+    as.factor(industry2) + as.factor(fyear),
+  data = rq1.model.data
+)
+```
+
+The following code shows the main specification, which includes both
+reporting indicators. We retain this short code block to make the
+estimated model explicit.
+
+```{r, echo=TRUE, results='hide'}
+rq1.m3 <- lm(
+  abs_discretionary_accruals ~
+    ICW + restatement +
+    size_w + leverage_w + sales_growth_w + loss + roa_w +
+    as.factor(industry2) + as.factor(fyear),
+  data = rq1.model.data
+)
+```
+
+```{r, include=FALSE}
+set.seed(10)
+
+firm.nest <- rq1.model.data %>%
+  group_by(gvkey) %>%
+  nest() %>%
+  ungroup()
+
+B <- 300
+
+boot.res <- data.frame(
+  m1.ICW = numeric(B),
+  m2.restatement = numeric(B),
+  m3.ICW = numeric(B),
+  m3.restatement = numeric(B)
+)
+
+for (i in 1:B) {
+  pick <- sample(nrow(firm.nest), nrow(firm.nest), replace = TRUE)
+
+  bdata <- firm.nest[pick, ] %>%
+    unnest(data)
+
+  b1 <- update(rq1.m1, data = bdata)
+  b2 <- update(rq1.m2, data = bdata)
+  b3 <- update(rq1.m3, data = bdata)
+
+  boot.res$m1.ICW[i] <- coef(b1)["ICW"]
+  boot.res$m2.restatement[i] <- coef(b2)["restatement"]
+  boot.res$m3.ICW[i] <- coef(b3)["ICW"]
+  boot.res$m3.restatement[i] <- coef(b3)["restatement"]
+}
+
+boot.summary <- function(est, draws, model, indicator) {
+  data.frame(
+    Model = model,
+    Indicator = indicator,
+    estimate = as.numeric(est),
+    std.error = sd(draws),
+    conf.low = as.numeric(quantile(draws, 0.025)),
+    conf.high = as.numeric(quantile(draws, 0.975))
+  )
+}
+
+rq1.boot.tests <- bind_rows(
+  boot.summary(coef(rq1.m1)["ICW"], boot.res$m1.ICW,
+               "Model 1", "Material weakness"),
+  boot.summary(coef(rq1.m2)["restatement"], boot.res$m2.restatement,
+               "Model 2", "Restatement"),
+  boot.summary(coef(rq1.m3)["ICW"], boot.res$m3.ICW,
+               "Model 3", "Material weakness"),
+  boot.summary(coef(rq1.m3)["restatement"], boot.res$m3.restatement,
+               "Model 3", "Restatement")
+)
+```
+
+## Results
+
+### Descriptive statistics
+
+These statistics describe the variables used in the regressions. 
+
+```{r rq1-descriptives}
+rq1.descriptives <- rq1.model.data %>%
+  select(
+    abs_discretionary_accruals,
+    ICW,
+    restatement,
+    size_w,
+    leverage_w,
+    sales_growth_w,
+    roa_w,
+    loss
+  ) %>%
+  pivot_longer(
+    cols = everything(),
+    names_to = "Variable",
+    values_to = "Value"
+  ) %>%
+  group_by(Variable) %>%
+  summarise(
+    N = sum(!is.na(Value)),
+    Mean = mean(Value, na.rm = TRUE),
+    SD = sd(Value, na.rm = TRUE),
+    Median = median(Value, na.rm = TRUE),
+    Min = min(Value, na.rm = TRUE),
+    Max = max(Value, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  mutate(
+    Variable = case_when(
+      Variable == "abs_discretionary_accruals" ~
+        "Absolute discretionary accruals",
+      Variable == "ICW" ~ "Material weakness",
+      Variable == "restatement" ~ "Restatement",
+      Variable == "size_w" ~ "Firm size",
+      Variable == "leverage_w" ~ "Leverage",
+      Variable == "sales_growth_w" ~ "Sales growth",
+      Variable == "roa_w" ~ "ROA",
+      Variable == "loss" ~ "Loss",
+      TRUE ~ Variable
+    )
+  ) %>%
+  mutate(
+    Variable = factor(
+      Variable,
+      levels = c("Absolute discretionary accruals", "Material weakness",
+                 "Restatement", "Firm size", "Leverage", "Sales growth",
+                 "Loss", "ROA")
+    )
+  ) %>%
+  arrange(Variable)
+
+kable(
+  rq1.descriptives,
+  format = "latex",
+  booktabs = TRUE,
+  linesep = "",
+  position = "H",
+  digits = 4,
+  caption = "RQ1: Descriptive statistics for the regression sample",
+  align = c("L{3.6cm}", rep("r", 6)),
+  format.args = list(big.mark = ",")
+)
+```
+
+### Accruals by reporting group
+
+We next compare the mean and median absolute discretionary accruals across the four groups. We can then have a preview of whether firm-years with a material weakness or restatement show larger absolute discretionary accruals before controlling for other factors
+
+```{r rq1-group-accruals}
+rq1.group.accruals <- rq1.model.data %>%
+  group_by(ICW, restatement) %>%
+  summarise(
+    N = n(),
+    Mean = mean(abs_discretionary_accruals),
+    Median = median(abs_discretionary_accruals),
+    SD = sd(abs_discretionary_accruals),
+    .groups = "drop"
+  ) %>%
+  mutate(
+    ICW = ifelse(ICW == 1, "Yes", "No"),
+    restatement = ifelse(restatement == 1, "Yes", "No")
+  )
+
+kable(
+  rq1.group.accruals,
+  format = "latex",
+  booktabs = TRUE,
+  linesep = "",
+  position = "H",
+  col.names = c(
+    "Material weakness",
+    "Restatement",
+    "N",
+    "Mean",
+    "Median",
+    "SD"
+  ),
+  digits = 4,
+  caption = "RQ1: Absolute discretionary accruals by reporting group",
+  align = c("l", "l", rep("r", 4)),
+  format.args = list(big.mark = ",")
+)
+```
+
+### Regression results
+
+The table below shows the results for the three models. For each variable, it gives the estimated coefficient, marked with significance stars, and the standard error in parentheses below it. The coefficient shows how much absolute discretionary accruals change when the corresponding variable increases by one unit, while other variables remain fixed. On the other hand, the standard error, t-statistic, and p-value indicate the reliability of the estimate. All models include industry and year effects, so firms are compared with others in the same industry and year.
+
+```{r rq1-regression-table}
+rq1.terms <- c("ICW", "restatement", "size_w", "leverage_w",
+               "sales_growth_w", "loss", "roa_w")
+rq1.labels <- c("Material weakness", "Restatement", "Firm size", "Leverage",
+                "Sales growth", "Loss", "ROA")
+
+rq1.coefs <- bind_rows(
+  tidy(rq1.m1) %>% mutate(model = "M1"),
+  tidy(rq1.m2) %>% mutate(model = "M2"),
+  tidy(rq1.m3) %>% mutate(model = "M3")
+) %>%
+  filter(term %in% rq1.terms) %>%
+  mutate(
+    stars = case_when(
+      p.value < 0.01 ~ "***",
+      p.value < 0.05 ~ "**",
+      p.value < 0.10 ~ "*",
+      TRUE ~ ""
+    ),
+    coef = paste0(sprintf("%.4f", estimate), stars),
+    se = paste0("(", sprintf("%.4f", std.error), ")")
+  ) %>%
+  select(model, term, coef, se) %>%
+  pivot_longer(c(coef, se), names_to = "row", values_to = "value") %>%
+  pivot_wider(names_from = model, values_from = value, values_fill = "") %>%
+  mutate(term = factor(term, levels = rq1.terms)) %>%
+  arrange(term, row) %>%
+  mutate(Variable = ifelse(row == "coef", rq1.labels[as.integer(term)], "")) %>%
+  select(Variable, M1, M2, M3)
+
+rq1.bottom <- data.frame(
+  Variable = c("Industry fixed effects", "Year fixed effects",
+               "Observations", "R-squared"),
+  M1 = c("Yes", "Yes", format(nobs(rq1.m1), big.mark = ","),
+         sprintf("%.3f", summary(rq1.m1)$r.squared)),
+  M2 = c("Yes", "Yes", format(nobs(rq1.m2), big.mark = ","),
+         sprintf("%.3f", summary(rq1.m2)$r.squared)),
+  M3 = c("Yes", "Yes", format(nobs(rq1.m3), big.mark = ","),
+         sprintf("%.3f", summary(rq1.m3)$r.squared))
+)
+
+bind_rows(rq1.coefs, rq1.bottom) %>%
+  kable(
+    format = "latex",
+    booktabs = TRUE,
+    position = "H",
+    col.names = c("Variable", "(1) Material weakness", "(2) Restatement",
+                  "(3) Both"),
+    caption = "RQ1: Regression results for absolute discretionary accruals",
+    align = c("l", "c", "c", "c"),
+    linesep = c(rep("", nrow(rq1.coefs) - 1), "\\midrule", rep("", 3))
+  )
+```
+
+Note: the dependent variable is absolute discretionary accruals. Conventional standard errors are in parentheses; \*, \*\* and \*\*\* denote significance at the 10%, 5% and 1% levels. The intercept and the industry and year effects are not shown.
+
+### Bootstrap tests
+
+The following table collects the reporting-indicator estimates across the three models, with bootstrap standard errors and 95% intervals from the firm-cluster bootstrap. If the whole interval lies above or below zero, we treat the result as evidence of a real relationship.
+
+```{r rq1-bootstrap-table}
+kable(
+  rq1.boot.tests,
+  format = "latex",
+  booktabs = TRUE,
+  linesep = "",
+  position = "H",
+  col.names = c(
+    "Model",
+    "Indicator",
+    "Coefficient",
+    "Bootstrap SE",
+    "95% lower",
+    "95% upper"
+  ),
+  digits = 6,
+  caption = "RQ1: Reporting indicators with firm-cluster bootstrap intervals",
+  align = c("l", "l", rep("r", 4))
+)
+```
+
+The graph compares the estimated reporting-indicator coefficients
+across the three models. Points show coefficient estimates and lines
+show 95% confidence intervals calculated with a firm-cluster bootstrap. The dashed line marks zero.
+
+```{r rq1-coefficient-graph, fig.height=4, fig.cap="RQ1: Reporting-indicator estimates as a percentage of mean absolute discretionary accruals (95\\% firm-cluster bootstrap intervals)"}
+mean.outcome <- mean(rq1.model.data$abs_discretionary_accruals)
+
+rq1.plot.data <- rq1.boot.tests %>%
+  mutate(
+    estimate  = 100 * estimate  / mean.outcome,
+    conf.low  = 100 * conf.low  / mean.outcome,
+    conf.high = 100 * conf.high / mean.outcome
+  )
+
+ggplot(
+  rq1.plot.data,
+  aes(x = Model, y = estimate)
+) +
+  geom_hline(
+    yintercept = 0,
+    linetype = "dashed",
+    color = "grey50"
+  ) +
+  geom_errorbar(
+    aes(
+      ymin = conf.low,
+      ymax = conf.high
+    ),
+    width = 0.15
+  ) +
+  geom_point(
+    size = 3,
+    color = "steelblue"
+  ) +
+  geom_text(
+    aes(label = round(estimate, 1)),
+    hjust = -0.4
+  ) +
+  facet_wrap(~ Indicator, nrow = 1, scales = "free_x") +
+  labs(
+    x = "Regression model",
+    y = "Difference as % of mean absolute\ndiscretionary accruals"
+  ) +
+  theme_bw()
+```
+
+From the graph ,each estimate is divided by the sample average of the outcome (0.0701) and shown as a percentage. Petersen (2009) shows that ordinary standard errors are too small when the same firms are observed over several years. Thus, we resample whole firms with replacement, because our 17,480 firm-years come from 3,130 firms.
+
+### Interpretation
+
+Absolute discretionary accruals measure how far a firm's reported accruals differ from what a standard accrual model predicts, so higher values indicate less reliable reporting as defined above.
+
+Firm-years with a material weakness have absolute discretionary accruals about 19% of the sample average higher than other firm-years. The number comes from 0.013545 / 0.0701 = 19.3% in Model 1 and 0.012994 / 0.0701 = 18.5% in Model 3. Adding the restatement indicator barely changes this estimate (from 19.3% to 18.5%). The 95% bootstrap interval for Model 3 runs from about 0.006123 / 0.0701 = 8.7% to 0.020405 / 0.0701 = 29.1% of the sample average, so the effect is real and not just chance. In the original units, Model 3's coefficient of 0.0130 (Table 6) equals about 0.012994 × 100% = 1.30% of lagged assets, after controlling for size, leverage, sales growth, losses, ROA, industry, and year. The bootstrap standard error (0.0037, Table 7) is about (0.003657 / 0.002525 - 1) × 100% = 45% larger than the unadjusted one (0.0025, Table 6), which is consistent with Petersen's (2009) point that ignoring repeated firm observations understates uncertainty, because right now there are 17,480 firm-years from 3,130 distinct firms in our dataset. This is also consistent with Doyle et al. (2007), who link material weaknesses to poorly estimated accruals. These results show that material weakness and absolute discretionary accruals tend to occur together. However, they do not necessarily mean that weak controls cause poor reporting. Thus, our statement/conclusion is: firms with a material weakness have larger discretionary accruals, which suggests their reported earnings are harder to explain with a standard accrual model.
+
+On the other hand, restatement firm-years show a smaller difference. As shown in Model 2, absolute discretionary accruals are about 0.006132 / 0.0701 = 8.75% of the sample average higher (coefficient 0.0061, Table 6), with a 95% bootstrap interval of about 0.000990 / 0.0701 = 1.4% to 0.011213 / 0.0701 = 16.0% (Table 7). Once material weakness is added in Model 3, the estimate falls to about 0.005012 / 0.0701 = 7.15% (0.0050, Table 6), and the bootstrap interval runs from about -0.000309 / 0.0701 = -0.4% to 0.009829 / 0.0701 = 14.0%, which includes zero (Table 7). The result is similar with uncapped controls (0.0046, p = 0.0396 with conventional standard errors), but without ROA the estimate falls to 0.0041 and is not statistically significant at the 5% level (p = 0.0746, Table 8). This means the restatement estimate is positive but small and imprecisely estimated, and part of the difference appears to overlap with material weaknesses. Thus, restatements show a weaker association with lower reporting quality than material weaknesses.
+
+Overall, H1a is supported, where firms with a material weakness have larger absolute discretionary accruals, and this result holds across all specifications. On the other hand, H1b is only partly supported. Restatement firm-years also have larger accruals, but the difference is small, is no longer reliable once material weaknesses are added and repeated firm observations are accounted for, and is only significant when ROA is controlled for.
+
+### Robustness checks
+
+The table below re-estimates Model 3 without ROA and with uncapped controls and ROA, using unadjusted standard errors.
+
+```{r rq1-robustness}
+rq1.m3.noroa <- update(rq1.m3, . ~ . - roa_w)
+
+rq1.m3.raw <- update(
+  rq1.m3,
+  . ~ . - size_w - leverage_w - sales_growth_w - roa_w +
+    size + leverage + sales_growth + roa
+)
+
+rq1.robustness <- bind_rows(
+  broom::tidy(rq1.m3.noroa) %>%
+    mutate(Specification = "Capped controls, no ROA"),
+  broom::tidy(rq1.m3.raw) %>%
+    mutate(Specification = "Uncapped controls and ROA")
+) %>%
+  filter(term %in% c("ICW", "restatement")) %>%
+  mutate(
+    term = ifelse(term == "ICW", "Material weakness", "Restatement"),
+    p.value = ifelse(p.value < 0.0001, "<0.0001", sprintf("%.4f", p.value))
+  ) %>%
+  select(Specification, term, estimate, std.error, p.value)
+
+kable(
+  rq1.robustness,
+  format = "latex",
+  booktabs = TRUE,
+  linesep = "",
+  position = "H",
+  col.names = c(
+    "Specification",
+    "Indicator",
+    "Coefficient",
+    "Unadjusted SE",
+    "p-value"
+  ),
+  digits = 4,
+  caption = "RQ1: Robustness checks for Model 3",
+  align = c("l", "l", rep("r", 3))
+)
+```
+
+
+The material weakness result barely changes across specifications: its coefficient is 0.0130 in Model 3 (Table 6), 0.0150 without ROA, and 0.0146 with uncapped controls (Table 8), and all are significant at the 1% level. Without ROA, the restatement coefficient drops to 0.0041, and the p-value is 0.0746, too high to count as significant at the 5% level. With uncapped controls, the coefficient is 0.0046 (p = 0.0396). Thus, its statistical significance depends on the model used. Overall, these checks suggest that the material weakness result is more robust to model changes than the restatement result.
+
+## Limitations
+
+First, only firm-years with both reporting indicators and all controls are used, which is 17,480 / 36,303 = 48.2% of the accrual sample. Most of the loss comes from the material weakness indicator because auditors are mainly required to issue opinions on internal control for larger firms. Therefore, smaller firms that have weaker controls and more earnings management could be underrepresented. As a result, our results may not apply to them. 
+
+Second, ROA and total accruals are both calculated from income before extraordinary items, so part of their relationship is mechanical, and accrual measures are known to be biased by firm performance (Kothari et al., 2005). This is important for the restatement result, knowing that, with conventional standard errors, it is significant with ROA but not without it (p = 0.0746, Table 8), and its bootstrap interval includes zero (Table 7). Thus, the restatement finding depends on how profitability is controlled for.
+
+## Use of R
+
+### Preparing the firm-year data
+
+We used `distinct()` and `group_by(gvkey, fyear)` with `filter()` to remove duplicate firm-years, keeping the record with positive total assets as discussed. We created size, ROA, leverage, and total accruals with `mutate()`. Lagged assets, sales changes, and receivable changes are set to missing when a year is skipped. Thus, `lag()` will not pick up a value from an earlier, non-consecutive year.
+
+### Building the two indicators
+
+For restatements, we used `inner_join()` to match firm-years to restatement records by company. We kept a match only if the fiscal year-end falls inside the restated period. For material weaknesses, we built the indicator the same way from the auditor assessments. Moreover, when a company-date had contradictory assessments, we set the value to `NA`. We used `NA` rather than 0 when a record was missing, so that a missing record is not treated as no weakness or restatement. This also explains why our regression sample falls from 36,303 to 17,857 firm-years (Table 1).
+
+### Estimating discretionary accruals
+
+We split the data by industry and year with `group_by(industry2, fyear)` and `nest()`, so each group has its own small dataset. Within each group, we fit a separate model with `map()` and `lm()` to estimate normal accruals. We did this because companies in different industries and different years record accruals differently. Before we performed the split, `filter(n() >= 10)` removed groups with fewer than 10 firm-years, since they are too small for a reliable model. We then used `tidy()` to collect each model's coefficients and checked them with `filter(is.na(estimate))`. This confirmed that every group succeeded in producing an estimate. Next, `predict()` gave each firm-year's expected accruals, and `unnest()` put all the groups back into one table. Finally, `abs()` of the difference between actual and expected accruals gave absolute discretionary accruals.
+
+### Controls and extreme values
+
+We capped size, leverage, sales growth, and ROA at the 1st and 99th percentiles of the regression sample, using `quantile()` and `ifelse()` (Table 3). We chose capping over deleting so that no observations are lost, and the cut-offs are computed once from the whole regression sample so that every firm-year is treated by the same rule.
+
+### Regressions and bootstrap
+
+We fit the three models with `lm()`, using `as.factor(industry2)` and `as.factor(fyear)` to control for industry and year. Since the same firm appears in several years, as mentioned, we ran a firm-cluster bootstrap. First, `nest()` by `gvkey` puts each firm's years into one row. Second, a `for` loop randomly picks firms with `sample(..., replace = TRUE)`, so a firm can be picked more than once, and `unnest()` rebuilds the dataset from the picked firms. Third, `update()` re-fits each model on the new data, and `coef()` saves the coefficient we are looking for. We repeated this 300 times after `set.seed(10)`, so the random picks can be reproduced, which also explains why the knitting and chunks running take relatively longer. We then used `sd()` to get the bootstrap standard error and `quantile()` to get the 95% interval (Table 7).
+
+### Tables and figure
+
+We produced the tables with `kable()` and the figure with `ggplot()`. The figure divides each coefficient by the sample mean of the outcome (0.0701), so the effects can be compared as percentages.
+\newpage
+
+# RQ2: Analyst Forecasts
+
+Do analysts have a harder time forecasting earnings for firms with material
+weaknesses or restated financial statements?
+
+## Hypotheses
+
+**H2a (Audit Deficiencies and Forecast Accuracy):** Weak internal controls and financial restatements create estimation noise and accounting opacity in the reported financial metrics. This makes it harder for analysts to forecast realized earnings accurately. 
+*H2a: Analysts following companies with audit deficiencies (ICMWs or restatements) have significantly larger earnings forecast errors.*
+
+**H2b (Audit Deficiencies and Analyst Disagreement):** Analysts rely more on private information when internal control reliability is compromised or historical numbers are restated. It increases the dispersion of predictions. 
+*H2b: Analyst earnings forecast dispersion is significantly higher for firms with audit deficiencies (ICMWs or restatements).*
+
+## Data and sample
+
+### Data sources
+
+The empirical sample integrates four institutional databases via Wharton Research Data Services (WRDS):
+(1) I/B/E/S unadjusted summary files for consensus median EPS forecasts, forecast dispersion, analyst coverage counts, forecast dates, and actual realized EPS;
+(2) Audit Analytics for SOX 404 internal control opinions and financial restatement records;
+(3) CRSP for monthly share prices;
+(4) Compustat North America for firm-level financial controls. Datasets are linked across firm-years using standard WRDS identifiers (GVKEY, PERMNO, CIK, and I/B/E/S ticker).
+
+### Sample selection
+
+Financial institutions (SIC 6000–6999) and regulated utilities (SIC 4900–4999) are excluded because they have different regulatory structures. Observations must have valid I/B/E/S actual EPS, consensus EPS forecasts measured 30 to 90 days before the fiscal period-end date, positive lagged share prices from CRSP, and at least two active analysts (NUMEST >= 2) to calculate forecast dispersion.
+
+```{r, echo=FALSE, warning=FALSE}
+company_clean <- company %>%
+  distinct() %>%
+  mutate(
+    cik_clean = str_pad(as.character(cik), 10, side = "left", pad = "0"),
+    sic_num   = as.numeric(sic)
+  ) %>%
+  select(gvkey, cik_clean, sic_num, conm, fic) %>%
+  distinct(gvkey, .keep_all = TRUE)
+
+# Same duplicate rule as RQ1, so the RQ1 object comp.clean is reused
+comp_base <- comp.clean %>%
+  mutate(datadate = as.Date(datadate),
+         fyear    = as.integer(fyear)) %>%
+  left_join(company_clean, by = "gvkey") %>%
+  filter(fic == "USA") %>% 
+  arrange(gvkey, fyear) %>%
+  group_by(gvkey) %>%
+  mutate(
+    previous_fyear = lag(fyear),
+    at_lag = ifelse(fyear == previous_fyear + 1, lag(at), NA_real_)
+  ) %>%
+  ungroup() %>%
+  mutate(
+    sic_code = if_else(is.na(sich), sic_num, as.numeric(sich)),
+    roa      = ib / ifelse(at > 0, at, NA_real_),
+    lev      = (coalesce(dltt, 0) + coalesce(dlc, 0)) / ifelse(at > 0, at, NA_real_),
+    mtb      = (prcc_f * csho) / ceq,
+    loss     = if_else(ni < 0, 1L, if_else(!is.na(ni), 0L, NA_integer_)),
+    prev_month = floor_date(datadate, "month")
+  ) %>%
+  filter(fyear >= 2012, fyear <= 2022)
+
+df_step0 <- comp_base
+n_step0 <- nrow(df_step0)
+
+df_step1 <- df_step0 %>%
+  filter(is.na(sic_code) |
+           !(sic_code >= 4900 & sic_code <= 4999) &
+           !(sic_code >= 6000 & sic_code <= 6999))
+n_step1 <- nrow(df_step1)
+
+df_step2 <- df_step1 %>%
+  filter(!is.na(at), at > 0,
+         !is.na(roa), !is.na(lev), !is.na(mtb), !is.na(loss))
+n_step2 <- nrow(df_step2)
+
+aa_link <- sox404 %>%
+  mutate(cik = as.numeric(company_fkey)) %>%
+  select(cik) %>%
+  distinct(cik) %>%
+  left_join(
+    company %>% mutate(cik = as.numeric(cik)) %>% select(gvkey, cik),
+    by = "cik"
+  ) %>%
+  filter(!is.na(gvkey))
+
+aa_link <- aa_link %>%
+  left_join(
+    sox404 %>% mutate(cik = as.numeric(company_fkey)) %>% select(cik, company_fkey),
+    by = "cik"
+  ) %>%
+  distinct(gvkey, company_fkey)
+
+sox_clean <- sox404 %>%
+  mutate(
+    fyear_aa = as.integer(fy_ic_op),
+    icmw = ifelse(ic_is_effective == "N", 1L, 0L) 
+  ) %>%
+  filter(!is.na(fyear_aa), !is.na(icmw)) %>%
+  group_by(company_fkey, fyear_aa) %>%
+  summarise(icmw = max(icmw), .groups = "drop") 
+
+restate_clean <- restate %>%
+  mutate(
+    fyear_aa = year(as.Date(res_begin_date)),
+    restate = 1L
+  ) %>%
+  filter(!is.na(fyear_aa)) %>%
+  group_by(company_fkey, fyear_aa) %>%
+  summarise(restate = max(restate), .groups = "drop")
+
+df_step3 <- df_step2 %>%
+  left_join(aa_link, by = "gvkey") %>%
+  left_join(sox_clean, by = c("company_fkey", "fyear" = "fyear_aa")) %>%
+  left_join(restate_clean, by = c("company_fkey", "fyear" = "fyear_aa")) %>%
+  mutate(
+    icmw = ifelse(is.na(icmw), 0L, icmw),
+    restate = ifelse(is.na(restate), 0L, restate)
+  )
+
+n_step3 <- nrow(df_step3)
+
+ibes_link_clean <- ibes.link %>%
+  mutate(sdate = as.Date(sdate), edate = as.Date(edate))
+
+ibes_act_clean <- ibes.act %>%
+  mutate(pends      = as.Date(pends),
+         anndats    = as.Date(anndats),
+         actual_eps = as.numeric(value)) %>%
+  filter(!is.na(actual_eps))
+
+ibes_sum_win <- ibes.sum %>%
+  mutate(statpers   = as.Date(statpers),
+         fpedats    = as.Date(fpedats),
+         days_before = as.numeric(fpedats - statpers)) %>%
+  filter(days_before >= 30, days_before <= 90)
+
+msf_lag <- msf %>%
+  mutate(date      = as.Date(date),
+         prc_abs   = abs(as.numeric(prc)),
+         lag_month = floor_date(date, "month") %m+% months(1)) %>%
+  select(permno, lag_month, prc_lag = prc_abs) %>%
+  distinct(permno, lag_month, .keep_all = TRUE)
+
+link_clean <- link.table %>%
+  mutate(linkdt    = as.Date(linkdt),
+         linkenddt = as.Date(linkenddt))
+
+df_step3_crsp <- df_step3 %>%
+  left_join(link_clean, by = "gvkey") %>%
+  filter(is.na(linkdt) | datadate >= linkdt,
+         is.na(linkenddt) | datadate <= linkenddt) %>%
+  left_join(msf_lag, by = c("permno", "prev_month" = "lag_month"))
+
+df_step4 <- df_step3_crsp %>%
+  inner_join(ibes_link_clean, by = "permno") %>%
+  filter(is.na(sdate) | datadate >= sdate,
+         is.na(edate) | datadate <= edate) %>%
+  inner_join(ibes_act_clean, by = c("ticker", "datadate" = "pends")) %>%
+  inner_join(ibes_sum_win,   by = c("ticker", "datadate" = "fpedats")) %>%
+  distinct(gvkey, fyear, .keep_all = TRUE)
+n_step4 <- nrow(df_step4)
+
+df_final_af <- df_step4 %>%
+  filter(!is.na(prc_lag), prc_lag > 0,
+         !is.na(medest), !is.na(stdev),
+         !is.na(numest), numest >= 2) %>%
+  mutate(fe   = abs(actual_eps - medest) / prc_lag,
+         disp = stdev / prc_lag)
+n_step5 <- nrow(df_final_af)
+
+
+table1_df <- tibble(
+  Step = c(
+    "Initial Compustat firm-years (2012-2022)",
+    "Less: Financial and utility firms",
+    "Less: Missing core financials",
+    "Merge with Audit Analytics",
+    "Less: Unmatched to I/B/E/S",
+    "Less: Bad price or < 2 analysts",
+    "Final sample"
+  ),
+  Removed = c(NA, n_step0 - n_step1, n_step1 - n_step2, 0L,
+              n_step3 - n_step4, n_step4 - n_step5, NA),
+  Remaining = c(n_step0, n_step1, n_step2, n_step3, n_step4, n_step5, n_step5)
+) %>%
+  # Blank cells instead of NA for the rows where nothing is removed
+  mutate(Removed = ifelse(is.na(Removed), "", format(Removed, big.mark = ",")))
+
+kable(
+  table1_df,
+  format = "latex",
+  booktabs = TRUE,
+  linesep = "",
+  position = "H",
+  col.names = c("Sample-selection step", "Removed", "Remaining"),
+  format.args = list(big.mark = ","),
+  caption = "RQ2: Sample selection (2012-2022)",
+  align = c("l", "r", "r")
+)
+```
+
+## Method
+
+### Forecast error and dispersion
+
+Forecast Error (Accuracy / Difficulty): 
+It measures how far the consensus median forecast is from actual realized earnings. Higher values indicate that it is more difficult for analysts to gauge the true earnings situation accurately.
+
+$$\text{FE}_{i,t} = \frac{\left|\text{Actual EPS}_{i,t} - \text{Consensus EPS}_{i,t}\right|}{P_{i,t-1}}$$
+where 
+(1) $\text{Actual EPS}_{i,t}$ is realized annual EPS from I/B/E/S
+(2) $\text{Consensus EPS}_{i,t}$ is the consensus median forecast (`medest`) measured 30 to 90 days before the fiscal period-end date (`fpedats`)
+(3) $P_{i,t-1}$ is the lagged share price (`prc_lag`) from CRSP
+
+Forecast Dispersion (Analyst Disagreement):
+This measures the divergence of opinion among analysts researching the same company at a specific point in time. A higher degree of dispersion indicates greater uncertainty or ambiguity within the information environment.
+
+$$\text{DISP}_{i,t} = \frac{\text{Std. Dev.}(\text{Forecasts}_{i,t})}{P_{i,t-1}}$$
+
+### Regression model
+
+This estimate the following fixed-effects regression model with controls for firm and analyst characteristics:
+
+$$Y_{i,t} = \alpha + \beta_1 \text{ICMW}_{i,t} + \beta_2 \text{RESTATE}_{i,t} + \sum_{k} \gamma_k \text{Control}_{k,i,t} + \mu_{\text{ind/firm}} + \lambda_t + \varepsilon_{i,t}$$
+where $Y_{i,t} \in \{\text{FE}_{i,t}, \text{DISP}_{i,t}\}$ is forecast error or forecast dispersion for firm $i$ in fiscal year $t$, and $\text{Control}_{k,i,t}$ includes NUMEST, HORIZON, SIZE, LEV, ROA, LOSS, and MTB. Across four models for each outcome, we estimate ICMW alone (1), RESTATE alone (2), and both jointly (3) with 4-digit SIC industry and year fixed effects, followed by a joint model with firm and year fixed effects (4).
+
+Because the same firm appears in several years, conventional standard errors are likely to be too small (Petersen, 2009). As in RQ1, Models (1) to (3) therefore use a firm-cluster bootstrap: we resample whole firms with replacement 300 times, re-estimate the models each time, and use the standard deviation of the 300 estimates as the standard error. A coefficient is significant at the 10%, 5% and 1% levels when its absolute value is larger than 1.645, 1.96 and 2.576 times its bootstrap standard error. Model (4) reports conventional standard errors, because its firm fixed effects add one dummy variable per firm to every re-estimation, which makes the bootstrap too slow.
+
+### Variable definitions
+
+```{r, echo=FALSE}
+var_table_df <- tribble(
+  ~Variable, ~Symbol, ~Definition, ~Source,
+  "Analyst Forecast Error", "FE",
+  "Absolute difference between actual EPS and consensus median EPS forecast (30--90 days before fiscal period-end), scaled by lagged stock price ($P_{i,t-1}$).",
+  "I/B/E/S, CRSP",
+  "Analyst Forecast Dispersion", "DISP",
+  "Standard deviation of analyst EPS forecasts (30--90 days before fiscal period-end), scaled by lagged stock price ($P_{i,t-1}$).",
+  "I/B/E/S, CRSP",
+  "Internal Control Weakness", "ICMW",
+  "Indicator equal to 1 if the firm receives an ineffective SOX 404 internal control opinion (ic\\_is\\_effective = \"N\") in fiscal year $t$, and 0 otherwise.",
+  "Audit Analytics",
+  "Financial Restatement", "RESTATE",
+  "Indicator equal to 1 if a financial restatement period begins in fiscal year $t$, and 0 otherwise.",
+  "Audit Analytics",
+  "Analyst Following", "NUMEST",
+  "Natural logarithm of 1 plus the number of analysts issuing EPS forecasts, $\\ln(1 + \\text{NUMEST}_{i,t})$.",
+  "I/B/E/S",
+  "Forecast Horizon", "HORIZON",
+  "Natural logarithm of calendar days between the consensus statistical period date (statpers) and fiscal period-end date (fpedats).",
+  "I/B/E/S",
+  "Firm Size", "SIZE",
+  "Natural logarithm of total assets at fiscal year-end, $\\ln(\\text{AT}_{i,t})$.",
+  "Compustat",
+  "Financial Leverage", "LEV",
+  "Total debt (long-term debt dltt plus debt in current liabilities dlc) divided by total assets (at).",
+  "Compustat",
+  "Return on Assets", "ROA",
+  "Income before extraordinary items (ib) divided by total assets (at).",
+  "Compustat",
+  "Loss Indicator", "LOSS",
+  "Indicator equal to 1 if net income (ni) in fiscal year $t$ is negative, and 0 otherwise.",
+  "Compustat",
+  "Market-to-Book Ratio", "MTB",
+  "Market value of common equity (prcc\\_f $\\times$ csho) divided by book value of common equity (ceq).",
+  "Compustat"
+)
+
+# Panel headings are added as rows, with a middle rule before Panels B and C
+panel.row <- function(panel, title) {
+  tibble(
+    Variable = paste0("\\textbf{", panel, "}"),
+    Symbol = "",
+    Definition = paste0("\\textbf{", title, "}"),
+    Source = ""
+  )
+}
+
+var_table_panels <- bind_rows(
+  panel.row("Panel A", "Dependent variables (analyst forecast difficulty)"),
+  var_table_df[1:2, ],
+  panel.row("Panel B", "Explanatory audit outcome variables"),
+  var_table_df[3:4, ],
+  panel.row("Panel C", "Analyst and firm control variables"),
+  var_table_df[5:11, ]
+)
+
+kable(
+  var_table_panels,
+  format = "latex",
+  booktabs = TRUE,
+  position = "H",
+  col.names = c("Variable", "Symbol", "Definition and measurement", "Source"),
+  escape = FALSE,
+  caption = "RQ2: Variable definitions and data sources",
+  align = c("L{2.8cm}", "L{1.6cm}", "L{8cm}", "L{2cm}"),
+  linesep = c("", "", "\\midrule", "", "", "\\midrule", rep("", 7))
+)
+```
+
+## Results
+
+### Descriptive statistics
+
+Table 11 shows the summary statistics for the final analyst forecast sample and compares firm-years characterized by audit deficiencies (where either ICMW or RESTATE equals 1) against clean control observations.
+
+As mentioned in hypothesis, the tests provide evidence that audit-related reporting failures degrade the external information environment. Specifically, analysts covering "defect" firms experience larger forecast errors (FE = 0.026) compared to analysts covering clean firms (FE = 0.018). The difference of 0.008 is significant at the 1% level (p < 0.01). Furthermore, disagreement between analysts is higher for defect firms. The table shows slightly higher forecast dispersion (DISP = 0.012 vs. 0.011, p < 0.05). They support the notion that compromised internal controls and restatements introduce estimation noise and accounting opacity. Therefore, we believe that analysts find it harder to accurately predict future earnings.
+
+The control variables also reveal important differences between the two groups. Firms with internal control weaknesses or restatements are riskier and more opaque. They are significantly less profitable (ROA = -0.049 vs. -0.040, p < 0.05), smaller in size (SIZE = 6.867 vs. 7.143, p < 0.01) and carry higher financial leverage (LEV = 0.247 vs. 0.236, p < 0.01). Additionally, these firms exhibit lower growth prospects (MTB = 3.582 vs. 3.916, p < 0.01) and attract significantly fewer analysts (NUMEST = 1.958 vs. 2.129, p < 0.01).
+
+In order to consider potential confounding factors arising from company characteristics, we turn to a multivariate panel regression framework that controls for these firm-level and analyst-level covariates simultaneously. It helps to isolate the incremental effect of ICMWs and restatements on forecast difficulty.
+```{r, echo=FALSE}
+df_q2 <- df_final_af %>%
+  mutate(
+    defect = ifelse(icmw == 1 | restate == 1, 1, 0),
+    size = log(at),
+    horizon = log(days_before),
+    numest = log(numest + 1)
+  ) %>%
+  filter(
+    is.finite(fe), 
+    is.finite(disp), 
+    is.finite(numest), 
+    is.finite(horizon), 
+    is.finite(size), 
+    is.finite(lev), 
+    is.finite(roa), 
+    is.finite(mtb),
+    !is.na(loss),
+
+    fe >= 0 & fe < 0.50,
+    disp >= 0 & disp < 0.50,
+    roa > -1 & roa < 1,
+    mtb > 0 & mtb < 20,
+    lev >= 0 & lev < 2
+  )
+
+vars_to_keep <- c("fe", "disp", "icmw", "restate", "numest", "horizon", "size", "lev", "roa", "loss", "mtb")
+
+df_long <- df_q2 %>%
+  select(defect, all_of(vars_to_keep)) %>%
+  pivot_longer(cols = -defect, names_to = "Variable", values_to = "Value")
+
+stats_full <- df_long %>%
+  group_by(Variable) %>%
+  summarise(
+    Full_Mean = mean(Value, na.rm = TRUE),
+    Full_SD = sd(Value, na.rm = TRUE),
+    Median = median(Value, na.rm = TRUE)
+  )
+
+stats_defect <- df_long %>%
+  filter(defect == 1) %>%
+  group_by(Variable) %>%
+  summarise(Mean_1 = mean(Value, na.rm = TRUE))
+
+stats_clean <- df_long %>%
+  filter(defect == 0) %>%
+  group_by(Variable) %>%
+  summarise(Mean_0 = mean(Value, na.rm = TRUE))
+
+table3_base <- stats_full %>%
+  left_join(stats_defect, by = "Variable") %>%
+  left_join(stats_clean, by = "Variable") %>%
+  mutate(Diff = Mean_1 - Mean_0)
+
+
+# p-values from a regression of each variable on the defect indicator,
+# stored with the variable name so that they are joined to the right row
+p_values <- tibble(
+  Variable = c("fe", "disp", "numest", "horizon", "size", "lev", "roa",
+               "loss", "mtb"),
+  p_val = c(
+    tidy(lm(fe ~ defect, data = df_q2))$p.value[2],
+    tidy(lm(disp ~ defect, data = df_q2))$p.value[2],
+    tidy(lm(numest ~ defect, data = df_q2))$p.value[2],
+    tidy(lm(horizon ~ defect, data = df_q2))$p.value[2],
+    tidy(lm(size ~ defect, data = df_q2))$p.value[2],
+    tidy(lm(lev ~ defect, data = df_q2))$p.value[2],
+    tidy(lm(roa ~ defect, data = df_q2))$p.value[2],
+    tidy(lm(loss ~ defect, data = df_q2))$p.value[2],
+    tidy(lm(mtb ~ defect, data = df_q2))$p.value[2]
+  )
+)
+
+table3_base <- table3_base %>%
+  left_join(p_values, by = "Variable") %>%
+  mutate(
+    stars = case_when(
+      is.na(p_val) ~ "",
+      p_val < 0.01 ~ "***",
+      p_val < 0.05 ~ "**",
+      p_val < 0.10 ~ "*",
+      TRUE ~ ""
+    ),
+    Diff_Stars = paste0(format(round(Diff, 3), nsmall = 3), stars)
+  )
+
+# Rows in the same order as the regression tables, with the symbols used
+# in the variable-definition table
+table3_final <- table3_base[match(vars_to_keep, table3_base$Variable), ] %>%
+  mutate(Variable = toupper(Variable)) %>%
+  select(Variable, Full_Mean, Full_SD, Median, Mean_1, Mean_0, Diff_Stars)
+
+kable(
+  table3_final,
+  format = "latex",
+  booktabs = TRUE,
+  linesep = "",
+  position = "H",
+  col.names = c("Variable", "Full mean", "Full SD", "Median",
+                "Defect mean", "Clean mean", "Difference"),
+  digits = 3,
+  caption = "RQ2: Summary statistics and difference-in-means tests",
+  align = c("l", rep("r", 6))
+)
+```
+
+Note: defect firm-years have ICMW or RESTATE equal to 1, and clean firm-years have both equal to 0. Difference is the defect mean minus the clean mean; \*\*\*, \*\* and \* denote significance at the 1%, 5% and 10% levels. Before the analysis, firm-years with extreme or invalid values (FE or DISP of 0.50 or more, ROA outside -1 to 1, MTB outside 0 to 20, leverage outside 0 to 2) are removed, leaving `r format(nrow(df_q2), big.mark = ",")` firm-years for Tables 11 to 13.
+
+### Visual evidence
+
+To provide a visual representation of the univariate comparisons presented in Table 11, Figure 2 tracks the annual incidence of ICMWs and restatements over our sample period. The trend suggests that while the proportion of firms experiencing financial restatements has generally declined since 2012 (from nearly 14% to under 6%), the incidence of internal control material weaknesses (ICMWs) fluctuates and rises sharply in the later years of the sample (reaching roughly 11% by 2022).
+
+Furthermore, Figures 3 and 4 give a first visual check of our hypotheses. Figure 3 demonstrates that the mean forecast error (FE) is visibly higher for the "Defect" group compared to the "Clean" group. Figure 4 shows a much smaller gap for forecast dispersion (DISP), with analysts showing only slightly greater disagreement when covering firms with ICMWs or restatements. These visual patterns justify the need to control for confounding variables in our multivariate regressions, which we turn to next.
+
+```{r, echo=FALSE}
+fig1_data <- df_q2 %>%
+  group_by(fyear) %>%
+  summarise(
+    ICMW = mean(icmw, na.rm = TRUE),
+    Restatement = mean(restate, na.rm = TRUE)
+  ) %>%
+  pivot_longer(cols = c(ICMW, Restatement), names_to = "Type", values_to = "Rate")
+```
+
+```{r rq2-fig-incidence, fig.cap="RQ2: Annual incidence of ICMW and restatements"}
+fig1_data %>%
+  ggplot(aes(x = fyear, y = Rate, color = Type)) +
+  geom_line() +
+  geom_point() +
+  scale_x_continuous(breaks = 2012:2022) +
+  scale_color_manual(values = c("ICMW" = "steelblue", "Restatement" = "darkorange")) +
+  labs(
+    x = "Fiscal year",
+    y = "Proportion of firms",
+    color = NULL
+  ) +
+  theme_bw() +
+  theme(legend.position = "bottom")
+```
+
+```{r, echo=FALSE}
+fig2_data <- df_q2 %>%
+  mutate(Group = ifelse(defect == 1, "Defect (ICMW/Restate)", "Clean")) %>%
+  group_by(Group) %>%
+  summarise(
+    Mean_FE = mean(fe, na.rm = TRUE),
+    Mean_DISP = mean(disp, na.rm = TRUE)
+  )
+```
+
+```{r rq2-fig-fe, fig.cap="RQ2: Mean forecast error by group"}
+p1 <- ggplot(fig2_data, aes(x = Group, y = Mean_FE, fill = Group)) +
+  geom_bar(stat = "identity", width = 0.5, show.legend = FALSE) +
+  scale_fill_manual(values = c("Clean" = "steelblue", "Defect (ICMW/Restate)" = "darkorange")) +
+  labs(x = "", y = "Mean forecast error (FE)") +
+  theme_bw()
+p1
+```
+
+```{r rq2-fig-disp, fig.cap="RQ2: Mean forecast dispersion by group"}
+p2 <- ggplot(fig2_data, aes(x = Group, y = Mean_DISP, fill = Group)) +
+  geom_bar(stat = "identity", width = 0.5, show.legend = FALSE) +
+  scale_fill_manual(values = c("Clean" = "steelblue", "Defect (ICMW/Restate)" = "darkorange")) +
+  labs(x = "", y = "Mean forecast dispersion (DISP)") +
+  theme_bw()
+p2
+```
+
+### Forecast error results
+
+```{r rq2-fe-models, include=FALSE}
+fe.m1 <- lm(fe ~ icmw + numest + horizon + size + lev + roa + loss + mtb + factor(sic_code) + factor(fyear), data = df_q2)
+fe.m2 <- lm(fe ~ restate + numest + horizon + size + lev + roa + loss + mtb + factor(sic_code) + factor(fyear), data = df_q2)
+fe.m3 <- lm(fe ~ icmw + restate + numest + horizon + size + lev + roa + loss + mtb + factor(sic_code) + factor(fyear), data = df_q2)
+fe.m4 <- lm(fe ~ icmw + restate + numest + horizon + size + lev + roa + loss + mtb + factor(gvkey) + factor(fyear), data = df_q2)
+
+rq2.terms  <- c("icmw", "restate", "numest", "horizon", "size", "lev", "roa", "loss", "mtb")
+rq2.labels <- c("ICMW", "RESTATE", "NUMEST", "HORIZON", "SIZE", "LEV", "ROA", "LOSS", "MTB")
+```
+
+```{r rq2-fe-boot, eval=FALSE}
+rq2.firm.nest <- df_q2 %>%
+  group_by(gvkey) %>%
+  nest() %>%
+  ungroup()
+
+set.seed(10)
+
+fe.boot <- rq2.firm.nest %>%
+  bootstraps(300) %>%
+  mutate(
+    M1 = map(splits, ~ tidy(update(fe.m1, data = unnest(analysis(.), data)))),
+    M2 = map(splits, ~ tidy(update(fe.m2, data = unnest(analysis(.), data)))),
+    M3 = map(splits, ~ tidy(update(fe.m3, data = unnest(analysis(.), data))))
+  ) %>%
+  select(id, M1, M2, M3) %>%
+  pivot_longer(c(M1, M2, M3), names_to = "model", values_to = "coefb") %>%
+  unnest(coefb) %>%
+  filter(term %in% rq2.terms)
+
+fe.boot.se <- fe.boot %>%
+  group_by(model, term) %>%
+  summarize(boot_se = sd(estimate)) %>%
+  ungroup()
+```
+
+```{r rq2-fe-save, eval=FALSE}
+saveRDS(fe.boot.se, "rq2_fe_boot_se.rds")
+```
+
+```{r rq2-fe-load, include=FALSE}
+fe.boot.se <- readRDS("rq2_fe_boot_se.rds")
+```
+
+```{r rq2-fe-results, include=FALSE}
+fe.res <- bind_rows(
+  tidy(fe.m1) %>% mutate(model = "M1"),
+  tidy(fe.m2) %>% mutate(model = "M2"),
+  tidy(fe.m3) %>% mutate(model = "M3"),
+  tidy(fe.m4) %>% mutate(model = "M4")
+) %>%
+  filter(term %in% rq2.terms) %>%
+  left_join(fe.boot.se, by = c("model", "term")) %>%
+  mutate(
+    se = ifelse(model == "M4", std.error, boot_se),
+    p_text = case_when(
+      model == "M4" & p.value < 0.01 ~ "p < 0.01",
+      model == "M4" & p.value < 0.05 ~ "p < 0.05",
+      model == "M4" & p.value < 0.10 ~ "p < 0.10",
+      model == "M4" ~ "p > 0.10",
+      abs(estimate) > 2.576 * se ~ "p < 0.01",
+      abs(estimate) > 1.960 * se ~ "p < 0.05",
+      abs(estimate) > 1.645 * se ~ "p < 0.10",
+      TRUE ~ "p > 0.10"
+    ),
+    stars = case_when(
+      p_text == "p < 0.01" ~ "***",
+      p_text == "p < 0.05" ~ "**",
+      p_text == "p < 0.10" ~ "*",
+      TRUE ~ ""
+    ),
+    sig = p_text %in% c("p < 0.01", "p < 0.05"),
+    txt = paste0(format(round(estimate, 3), nsmall = 3), ", ", p_text)
+  )
+
+fe.icmw.m1 <- fe.res %>% filter(model == "M1", term == "icmw")
+fe.icmw.m3 <- fe.res %>% filter(model == "M3", term == "icmw")
+fe.icmw.m4 <- fe.res %>% filter(model == "M4", term == "icmw")
+fe.res.m2 <- fe.res %>% filter(model == "M2", term == "restate")
+fe.res.m3 <- fe.res %>% filter(model == "M3", term == "restate")
+fe.res.m4 <- fe.res %>% filter(model == "M4", term == "restate")
+```
+
+Table 12 presents the multivariate regression results for analyst forecast error (FE). `r ifelse(fe.icmw.m1$sig & fe.icmw.m3$sig & fe.icmw.m4$sig, "Consistent with Hypothesis 2a, the coefficient for **ICMW** is positive and statistically significant across Models 1, 3, and 4", "The coefficient for **ICMW** is positive across Models 1, 3, and 4, but it is not statistically significant in all of them")` (`r fe.icmw.m1$txt` in Model 1, `r fe.icmw.m3$txt` in Model 3, and `r fe.icmw.m4$txt` in Model 4). This indicates that analysts experience significantly greater difficulty forecasting earnings for firms with material weaknesses in internal controls, even after controlling for firm size, profitability, and analyst coverage.
+
+Regarding RESTATE, `r ifelse(fe.res.m2$sig & fe.res.m3$sig, "we find partial support for Hypothesis 2a. In the industry-fixed-effects specifications, the coefficient on RESTATE is positive and statistically significant both on its own in Model (2) and jointly alongside ICMW in Model (3)", ifelse(fe.res.m2$sig, "we find only weak support for Hypothesis 2a. In the industry-fixed-effects specifications, the coefficient on RESTATE is positive and statistically significant on its own in Model (2), but not jointly alongside ICMW in Model (3)", "we do not find support for Hypothesis 2a. In the industry-fixed-effects specifications, the coefficient on RESTATE is positive but not statistically significant, either on its own in Model (2) or jointly alongside ICMW in Model (3)"))` (`r fe.res.m2$txt` and `r fe.res.m3$txt`). Once we include firm fixed effects in Model (4), the RESTATE coefficient attenuates to `r format(round(fe.res.m4$estimate, 3), nsmall = 3)` and is statistically insignificant, whereas ICMW remains positive and significant (`r fe.icmw.m4$txt`). This pattern suggests that while restatements coincide with higher forecast errors across firms, within-firm increases in forecast difficulty are driven primarily by ongoing internal control weaknesses rather than historical restatement periods.
+
+The control variables behave as expected: firms with greater analyst coverage (NUMEST), larger size (SIZE), higher profitability (ROA), and higher market-to-book ratios (MTB) experience significantly lower forecast errors, while firms with higher leverage (LEV) and negative earnings (LOSS) experience higher forecast errors.
+
+```{r rq2-fe-table}
+table4_coefs <- fe.res %>%
+  mutate(
+    coef = paste0(format(round(estimate, 3), nsmall = 3), stars),
+    se = paste0("(", format(round(se, 4), nsmall = 4), ")")
+  ) %>%
+  select(model, term, coef, se) %>%
+  pivot_longer(c(coef, se), names_to = "row", values_to = "value") %>%
+  pivot_wider(names_from = model, values_from = value, values_fill = "") %>%
+  mutate(term = factor(term, levels = rq2.terms)) %>%
+  arrange(term, row) %>%
+  mutate(Variable = ifelse(row == "coef", rq2.labels[as.integer(term)], "")) %>%
+  select(Variable, M1, M2, M3, M4)
+
+table4_bottom <- data.frame(
+  Variable = c("Industry fixed effects", "Firm fixed effects",
+               "Year fixed effects", "Observations", "R-squared"),
+  M1 = c("Yes", "No", "Yes", format(nobs(fe.m1), big.mark = ","),
+         format(round(summary(fe.m1)$r.squared, 3), nsmall = 3)),
+  M2 = c("Yes", "No", "Yes", format(nobs(fe.m2), big.mark = ","),
+         format(round(summary(fe.m2)$r.squared, 3), nsmall = 3)),
+  M3 = c("Yes", "No", "Yes", format(nobs(fe.m3), big.mark = ","),
+         format(round(summary(fe.m3)$r.squared, 3), nsmall = 3)),
+  M4 = c("No", "Yes", "Yes", format(nobs(fe.m4), big.mark = ","),
+         format(round(summary(fe.m4)$r.squared, 3), nsmall = 3))
+)
+
+bind_rows(table4_coefs, table4_bottom) %>%
+  kable(
+    format = "latex",
+    booktabs = TRUE,
+    position = "H",
+    col.names = c("Variable", "(1) ICMW", "(2) Restate", "(3) Joint", "(4) Joint (Firm FE)"),
+    caption = "RQ2: Regression results for analyst forecast error (FE)",
+    align = c("l", rep("c", 4)),
+    linesep = c(rep("", nrow(table4_coefs) - 1), "\\midrule", rep("", 4))
+  )
+```
+
+Note: the dependent variable is analyst forecast error (FE). Standard errors are in parentheses: firm-cluster bootstrap standard errors (300 resamples) in Models (1) to (3), and conventional standard errors in Model (4); \*, \*\* and \*\*\* denote significance at the 10%, 5% and 1% levels. The intercept and the fixed effects are not shown.
+
+### Forecast dispersion results
+
+```{r rq2-disp-models, include=FALSE}
+disp.m1 <- lm(disp ~ icmw + numest + horizon + size + lev + roa + loss + mtb + factor(sic_code) + factor(fyear), data = df_q2)
+disp.m2 <- lm(disp ~ restate + numest + horizon + size + lev + roa + loss + mtb + factor(sic_code) + factor(fyear), data = df_q2)
+disp.m3 <- lm(disp ~ icmw + restate + numest + horizon + size + lev + roa + loss + mtb + factor(sic_code) + factor(fyear), data = df_q2)
+disp.m4 <- lm(disp ~ icmw + restate + numest + horizon + size + lev + roa + loss + mtb + factor(gvkey) + factor(fyear), data = df_q2)
+```
+
+```{r rq2-disp-boot, eval=FALSE}
+rq2.firm.nest <- df_q2 %>%
+  group_by(gvkey) %>%
+  nest() %>%
+  ungroup()
+
+set.seed(10)
+
+disp.boot <- rq2.firm.nest %>%
+  bootstraps(300) %>%
+  mutate(
+    M1 = map(splits, ~ tidy(update(disp.m1, data = unnest(analysis(.), data)))),
+    M2 = map(splits, ~ tidy(update(disp.m2, data = unnest(analysis(.), data)))),
+    M3 = map(splits, ~ tidy(update(disp.m3, data = unnest(analysis(.), data))))
+  ) %>%
+  select(id, M1, M2, M3) %>%
+  pivot_longer(c(M1, M2, M3), names_to = "model", values_to = "coefb") %>%
+  unnest(coefb) %>%
+  filter(term %in% rq2.terms)
+
+disp.boot.se <- disp.boot %>%
+  group_by(model, term) %>%
+  summarize(boot_se = sd(estimate)) %>%
+  ungroup()
+```
+
+```{r rq2-disp-save, eval=FALSE}
+saveRDS(disp.boot.se, "rq2_disp_boot_se.rds")
+```
+
+```{r rq2-disp-load, include=FALSE}
+disp.boot.se <- readRDS("rq2_disp_boot_se.rds")
+```
+
+```{r rq2-disp-results, include=FALSE}
+disp.res <- bind_rows(
+  tidy(disp.m1) %>% mutate(model = "M1"),
+  tidy(disp.m2) %>% mutate(model = "M2"),
+  tidy(disp.m3) %>% mutate(model = "M3"),
+  tidy(disp.m4) %>% mutate(model = "M4")
+) %>%
+  filter(term %in% rq2.terms) %>%
+  left_join(disp.boot.se, by = c("model", "term")) %>%
+  mutate(
+    se = ifelse(model == "M4", std.error, boot_se),
+    p_text = case_when(
+      model == "M4" & p.value < 0.01 ~ "p < 0.01",
+      model == "M4" & p.value < 0.05 ~ "p < 0.05",
+      model == "M4" & p.value < 0.10 ~ "p < 0.10",
+      model == "M4" ~ "p > 0.10",
+      abs(estimate) > 2.576 * se ~ "p < 0.01",
+      abs(estimate) > 1.960 * se ~ "p < 0.05",
+      abs(estimate) > 1.645 * se ~ "p < 0.10",
+      TRUE ~ "p > 0.10"
+    ),
+    stars = case_when(
+      p_text == "p < 0.01" ~ "***",
+      p_text == "p < 0.05" ~ "**",
+      p_text == "p < 0.10" ~ "*",
+      TRUE ~ ""
+    ),
+    sig = p_text %in% c("p < 0.01", "p < 0.05"),
+    txt = paste0(format(round(estimate, 3), nsmall = 3), ", ", p_text)
+  )
+
+disp.icmw.m1 <- disp.res %>% filter(model == "M1", term == "icmw")
+disp.icmw.m3 <- disp.res %>% filter(model == "M3", term == "icmw")
+disp.icmw.m4 <- disp.res %>% filter(model == "M4", term == "icmw")
+disp.res.m2 <- disp.res %>% filter(model == "M2", term == "restate")
+disp.res.m3 <- disp.res %>% filter(model == "M3", term == "restate")
+disp.res.m4 <- disp.res %>% filter(model == "M4", term == "restate")
+```
+
+Table 13 evaluates the impact of audit deficiencies on cross-analyst disagreement (DISP). `r ifelse(disp.icmw.m1$sig & disp.icmw.m3$sig, "Consistent with Hypothesis 2b, the coefficient on ICMW is positive and statistically significant in Models (1) and (3)", "The coefficient on ICMW is positive in Models (1) and (3), but it is not statistically significant in both models once repeated firm observations are accounted for")` (`r disp.icmw.m1$txt` and `r disp.icmw.m3$txt`), and it attenuates to `r format(round(disp.icmw.m4$estimate, 3), nsmall = 3)` and is not significant under firm fixed effects in Model (4).
+
+`r ifelse(fe.res.m2$sig, "Unlike the forecast error results, where RESTATE is significant in the industry-fixed-effects models", "As in the forecast error results")`, we do not find support for Hypothesis 2b regarding `RESTATE`, as its coefficient is near zero and statistically insignificant across Models (2), (3), and (4) (`r disp.res.m2$txt`, `r disp.res.m3$txt`, and `r disp.res.m4$txt`). `r ifelse(disp.icmw.m3$sig, "This reinforces the view that ongoing material weaknesses (ICMW) generate more cross-analyst ambiguity than historical restatement periods.", "Therefore, H2b is not supported: once repeated firm observations are accounted for, neither audit deficiency comes with significantly higher forecast dispersion.")`
+
+For the control variables, firms with higher analyst coverage (`NUMEST`), larger size (`SIZE`), higher profitability (`ROA`), higher growth prospects (`MTB`), and longer forecast horizons (`HORIZON`) experience significantly lower dispersion, while firms with higher leverage (`LEV`) exhibit greater analyst disagreement. `LOSS` is not statistically significant in any model.
+
+```{r rq2-disp-table}
+table5_coefs <- disp.res %>%
+  mutate(
+    coef = paste0(format(round(estimate, 3), nsmall = 3), stars),
+    se = paste0("(", format(round(se, 4), nsmall = 4), ")")
+  ) %>%
+  select(model, term, coef, se) %>%
+  pivot_longer(c(coef, se), names_to = "row", values_to = "value") %>%
+  pivot_wider(names_from = model, values_from = value, values_fill = "") %>%
+  mutate(term = factor(term, levels = rq2.terms)) %>%
+  arrange(term, row) %>%
+  mutate(Variable = ifelse(row == "coef", rq2.labels[as.integer(term)], "")) %>%
+  select(Variable, M1, M2, M3, M4)
+
+table5_bottom <- data.frame(
+  Variable = c("Industry fixed effects", "Firm fixed effects",
+               "Year fixed effects", "Observations", "R-squared"),
+  M1 = c("Yes", "No", "Yes", format(nobs(disp.m1), big.mark = ","),
+         format(round(summary(disp.m1)$r.squared, 3), nsmall = 3)),
+  M2 = c("Yes", "No", "Yes", format(nobs(disp.m2), big.mark = ","),
+         format(round(summary(disp.m2)$r.squared, 3), nsmall = 3)),
+  M3 = c("Yes", "No", "Yes", format(nobs(disp.m3), big.mark = ","),
+         format(round(summary(disp.m3)$r.squared, 3), nsmall = 3)),
+  M4 = c("No", "Yes", "Yes", format(nobs(disp.m4), big.mark = ","),
+         format(round(summary(disp.m4)$r.squared, 3), nsmall = 3))
+)
+
+bind_rows(table5_coefs, table5_bottom) %>%
+  kable(
+    format = "latex",
+    booktabs = TRUE,
+    position = "H",
+    col.names = c("Variable", "(1) ICMW", "(2) Restate", "(3) Joint", "(4) Joint (Firm FE)"),
+    caption = "RQ2: Regression results for analyst forecast dispersion (DISP)",
+    align = c("l", rep("c", 4)),
+    linesep = c(rep("", nrow(table5_coefs) - 1), "\\midrule", rep("", 4))
+  )
+```
+
+Note: the dependent variable is analyst forecast dispersion (DISP). Standard errors are in parentheses: firm-cluster bootstrap standard errors (300 resamples) in Models (1) to (3), and conventional standard errors in Model (4); \*, \*\* and \*\*\* denote significance at the 10%, 5% and 1% levels. The intercept and the fixed effects are not shown.
+
+## Limitations
+
+While this study provides robust evidence regarding the relationship between audit deficiencies and the difficulty of analyst forecasting, several limitations must be considered. First, the requirement for at least two active analysts (NUMEST larger than or equal to 2) restricts the sample to larger firms with higher market visibility. Consequently, the findings may not generalize to small-cap or thinly traded firms, which often operate in environments with lower information transparency yet lack analyst coverage. Second, although the study incorporates industry and firm fixed effects, concerns regarding endogeneity cannot be entirely ruled out. Unobserved, time-varying factors—such as sudden changes in management, macroeconomic shocks, or shifts in corporate strategy—could simultaneously lead to internal control deficiencies and increase forecasting difficulty.
+
+Third, this study employs "absolute forecast error" as a measure of forecasting difficulty; while this metric captures the overall magnitude of inaccuracy, it fails to indicate the direction of the error. Thus, it remains unclear whether analysts exhibit a systematic optimistic or pessimistic bias when covering firms with audit deficiencies. Fourth, in Model (4), which includes firm fixed effects, the coefficient estimates exhibit attenuation—particularly in the dispersion models concerning financial restatements (RESTATE) and material weaknesses in internal control (ICMW). This suggests that the variation in forecasting difficulty stems primarily from cross-sectional differences between firms, rather than from changes within a single firm over time. This is a common challenge in auditing research, as firms that disclose material weaknesses often experience recurring issues, leaving limited within-firm variation available for estimation. In addition, Model (4) still reports conventional standard errors, because bootstrapping a model with firm fixed effects is too slow, so its p-values may be somewhat understated (Petersen, 2009). Finally, the financial restatement indicator used in this study flags accounting periods for which a restatement subsequently occurred; however, the timing of analysts' reactions to the announcement of such restatements may vary. Future research could employ event-study methodologies to more precisely pinpoint the exact timing of information shocks.
+
+## Use of R
+
+### Preparing the firm-year and audit data
+We start from comp.clean (reusing RQ1's duplicate-resolution rule on Compustat firm-years) and join company_clean on gvkey to filter to U.S. firms (fic == "USA") for 2012–2022. Lagged total assets (at_lag) are constructed with lag()inside group_by(gvkey) using ifelse(fyear == previous_fyear + 1, ...) so non-consecutive years are not treated as consecutive lags, while sic_code falls back to sic_num when sich is missing and excludes financial (6000–6999) and utility (4900–4999 industries. For the audit indicators, sox_clean flags icmw = 1 when ic_is_effective == "N" and aggregates by company_fkey and fyear_aa using max(icmw), while restate_clean sets restate = 1 based on year(as.Date(res_begin_date)). After left-joining both indicators onto the Compustat sample, missing values (is.na()) are recoded to 0L so firm-years without a flagged weakness or restatement start year are coded as zero in the RQ2 sample.
+
+### Linking CRSP and I/B/E/S
+To match each firm-year to its pre-period stock price and analyst forecasts, we link gvkey to permno via link.table(filtering to datadate within [linkdt, linkenddt]) and attach one-month-lagged absolute CRSP share prices (prc_lag, shifted forward by one month with floor_date(date, "month") %m+% months(1) to match prev_month). We then join ibes.link (checking datadate against sdate and edate), match ibes.act on ticker and datadate == pends, and inner-join ibes.sum on ticker and datadate == fpedats after filtering days_before = as.numeric(fpedats - statpers) to [30, 90]. Using distinct(gvkey, fyear, .keep_all = TRUE) keeps one row per firm-year before filtering for positive prc_lag, non-missing medest and stdev, and numest >= 2 to compute fe and disp.
+
+### Sample trimming and descriptive outputs
+Before computing summary statistics and plots, df_q2 creates defect (icmw == 1 | restate == 1), takes natural logs for size, horizon, and numest (log(numest + 1)), checks is.finite(), and filters out extreme or invalid values (fe or disp >= 0.50, roa outside (-1, 1), mtb outside (0, 20), or lev outside (0, 2)). Difference-in-means tests in Table 11 extract p-values from bivariate regressions (lm(var ~ defect, data = df_q2)) using broom::tidy() and attach significance stars with case_when(), while ggplot2 generates the annual incidence line chart and group bar charts for mean fe and disp.
+
+### Regressions and bootstrap standard errors
+For both fe and disp, we fit four linear models with lm(): three with factor(sic_code) and factor(fyear) (ICMW alone, RESTATE alone, and both jointly) and a fourth joint model replacing industry fixed effects with firm fixed effects (factor(gvkey)). In the bootstrap chunks (eval=FALSE), df_q2 is nested by gvkey (rq2.firm.nest), resampled 300 times with bootstraps(300) after set.seed(10), re-estimated on each analysis(.) split via update() and map(), and summarized by taking sd(estimate) as boot_se, which is then saved to and loaded from .rds files (rq2_fe_boot_se.rds and rq2_disp_boot_se.rds). In the results chunks, significance stars and p-value labels for Models (1) to (3) are assigned using t-ratio cutoffs (1.645, 1.960, and 2.576 times boot_se), whereas Model (4) uses std.error and p.value from tidy() because firm fixed effects make 300 bootstrap re-fits slow.
+
+### Tables and inline text
+All RQ2 tables are formatted for LaTeX PDF output via kable(..., format = "latex", booktabs = TRUE), combining coefficient/standard-error rows (pivot_longer() and pivot_wider()) with a bottom summary block of fixed effects, observation counts, and R-squared. Key numbers and significance statements in the forecast error and dispersion narratives are inserted dynamically using inline R expressions (r ...) referencing fe.res, disp.res, and nrow(df_q2)so the prose stays aligned with the tables.
+
+\newpage
+
+
+# RQ3: Market Reaction to Non-reliance Filings
+
+How do stocks react around Form 8-K Item 4.02 non-reliance filings?
+
+## Hypotheses
+
+Since 2004, a company must file a Form 8-K under Item 4.02 within four business days after it concludes that previously issued financial statements should no longer be relied upon (U.S. Securities and Exchange Commission, 2026). The filing acted as the formal signal to investors that past numbers were wrong, which is also the natural date to measure how the market reacts.
+
+In the analysis, a negative market reaction to non-reliance filings is expected because restatements not only raise concerns about a firm's reported financial performance but also undermine investors' confidence in management and the reliability of future financial reporting. Consistent with this expectation, there is prior research demonstrating that restatement announcements are generally associated with substantial negative abnormal returns. For example, Palmrose et al. (2004) has documented an average abnormal return of approximately -9% around restatement announcements during 1995-1999, with more severe reactions when fraud is involved. This negative reaction is particularly pronounced when restatements reflect intentional misreporting rather than unintentional errors, as Hennes et al. (2008) report abnormal returns of approximately -14% for irregularities, compared with -2% for errors. These findings suggest that investors respond not only to the correction of past financial information but also to the perceived severity and credibility implications of the underlying reporting failure.
+
+In the following event study, three hypotheses are going to be tested:
+
+* **H3a:** On average, stock prices fall when a non-reliance filing is announced.
+* **H3b:** The fall is larger when the restatement involves fraud or an SEC investigation.
+* **H3c:** The fall is smaller when the firm had already reported a material weakness in internal control, because investors were partly warned in advance.
+
+## Data and sample
+
+### Data sources
+
+The event study is based on five data sources:
+
+* **Audit Analytics Financial Restatements:** One record per restatement disclosure, with the company CIK, the filing date, the form in which the restatement was disclosed, the restated period, and flags for fraud and SEC investigation.
+* **CRSP Daily Stock File:** Daily returns, prices and shares outstanding. Daily data are needed because a monthly return is too coarse to isolate the reaction to a single filing.
+* **CRSP Daily Index File:** The value-weighted market return including dividends, which is used as the benchmark for normal returns.
+* **Compustat company file and the CRSP/Compustat link table:** To match each filing to a stock, to keep U.S.-incorporated firms.
+* **CRSP stock names file:** The history of each stock's industry code and company name. It is used to identify special purpose acquisition companies (SPACs), meaning firms that, on or before the filing date, had SIC code 6770 (blank-check companies) or "Acquisition" in their name. The historical record is used as Compustat only keeps a firm's current industry code, and most SPACs have since merged with an operating company.
+
+```{r rq3-prepare-nonreliance, eval=FALSE, include=FALSE}
+nonreli <- readRDS("aa_restate.rds")
+
+names(nonreli)
+table(nonreli$restatement_type)
+
+nonreli <- nonreli %>%
+  filter(grepl("^Restatement", restatement_type)) %>%
+  rename(any_of(c(res_sec_invest = "res_sec_investigation")))
+
+saveRDS(nonreli, "aa_nonreli.rds")
+```
+
+```{r rq3-build-events, include=FALSE}
+nonreli <- readRDS("aa_nonreli.rds")
+
+rq3.filings <- nonreli %>%
+  mutate(
+    cik_id = as.numeric(company_fkey),
+    file_date = as.Date(file_date),
+    res_begin_date = as.Date(res_begin_date),
+    res_end_date = as.Date(res_end_date),
+    fraud = as.numeric(res_fraud),
+    sec_invest = as.numeric(res_sec_invest)
+  ) %>%
+  filter(
+    !is.na(cik_id), cik_id > 0,
+    !is.na(file_date),
+    file_date >= as.Date("2012-01-01"),
+    file_date <= as.Date("2022-12-31")
+  )
+
+n.rq3.raw <- nrow(rq3.filings)
+
+if ("form_fkey" %in% names(rq3.filings)) {
+  rq3.filings <- rq3.filings %>%
+    filter(grepl("^8-K", form_fkey))
+}
+
+n.rq3.8k <- nrow(rq3.filings)
+
+rq3.events <- rq3.filings %>%
+  group_by(cik_id, file_date) %>%
+  summarise(
+    fraud = max(fraud, na.rm = TRUE),
+    sec_invest = max(sec_invest, na.rm = TRUE),
+    res_begin_date = min(res_begin_date, na.rm = TRUE),
+    res_end_date = max(res_end_date, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  mutate(
+    fraud = ifelse(is.infinite(fraud) | is.na(fraud), 0, fraud),
+    sec_invest = ifelse(is.infinite(sec_invest) | is.na(sec_invest), 0, sec_invest),
+    restated_years = as.numeric(res_end_date - res_begin_date) / 365.25,
+    restated_years = ifelse(is.infinite(restated_years) | restated_years < 0,
+                            NA_real_, restated_years)
+  )
+
+n.rq3.events <- nrow(rq3.events)
+
+rq3.events <- rq3.events %>%
+  arrange(cik_id, file_date) %>%
+  group_by(cik_id) %>%
+  mutate(days_since_last = as.numeric(file_date - lag(file_date))) %>%
+  ungroup() %>%
+  filter(is.na(days_since_last) | days_since_last > 30)
+
+n.rq3.dedup <- nrow(rq3.events)
+
+cik.gvkey <- company %>%
+  distinct() %>%
+  filter(fic == "USA") %>%
+  mutate(cik_id = as.numeric(cik)) %>%
+  filter(!is.na(cik_id), cik_id > 0) %>%
+  group_by(cik_id) %>%
+  filter(n_distinct(gvkey) == 1) %>%
+  ungroup() %>%
+  select(cik_id, gvkey, conm, sic) %>%
+  distinct(cik_id, .keep_all = TRUE)
+
+rq3.events <- rq3.events %>%
+  inner_join(cik.gvkey, by = "cik_id")
+
+n.rq3.gvkey <- nrow(rq3.events)
+
+rq3.events <- rq3.events %>%
+  inner_join(link.table, by = "gvkey", relationship = "many-to-many") %>%
+  filter(
+    file_date >= as.Date(linkdt),
+    file_date <= as.Date(linkenddt)
+  ) %>%
+  arrange(cik_id, file_date, permno) %>%
+  distinct(cik_id, file_date, .keep_all = TRUE) %>%
+  mutate(
+    event_id = row_number(),
+    spac = ifelse(!is.na(sic) & as.character(sic) == "6770", 1, 0),
+    serious = ifelse(fraud == 1 | sec_invest == 1, 1, 0)
+  ) %>%
+  select(event_id, cik_id, gvkey, permno, conm, sic, file_date,
+         fraud, sec_invest, serious, spac, restated_years)
+
+n.rq3.permno <- nrow(rq3.events)
+
+event.permnos <- unique(rq3.events$permno)
+```
+
+```{r rq3-download-daily-crsp, eval=FALSE, include=FALSE}
+dsf <-
+  wrds %>%
+  tbl(in_schema('crsp','dsf')) %>%
+  filter(
+    permno %in% !!event.permnos,
+    date >= as.Date('2011-01-01'),
+    date <= as.Date('2023-03-31')
+  ) %>%
+  select(permno, date, ret, prc, shrout) %>%
+  collect()
+
+dsi <-
+  wrds %>%
+  tbl(in_schema('crsp','dsi')) %>%
+  filter(
+    date >= as.Date('2011-01-01'),
+    date <= as.Date('2023-03-31')
+  ) %>%
+  select(date, vwretd) %>%
+  collect()
+
+saveRDS(dsf, "crsp_dsf_events.rds")
+saveRDS(dsi, "crsp_dsi.rds")
+```
+
+```{r rq3-abnormal-returns, include=FALSE}
+dsf <- readRDS("crsp_dsf_events.rds")
+dsi <- readRDS("crsp_dsi.rds")
+
+trading.days <- dsi %>%
+  mutate(date = as.Date(date)) %>%
+  arrange(date) %>%
+  mutate(tday = row_number())
+
+rq3.events <- rq3.events %>%
+  mutate(
+    tday0 = findInterval(as.numeric(file_date - 1),
+                         as.numeric(trading.days$date)) + 1
+  ) %>%
+  filter(tday0 <= nrow(trading.days)) %>%
+  mutate(event_date = trading.days$date[tday0])
+
+rq3.daily <- dsf %>%
+  mutate(date = as.Date(date)) %>%
+  inner_join(trading.days, by = "date") %>%
+  inner_join(
+    rq3.events %>% select(event_id, permno, tday0),
+    by = "permno",
+    relationship = "many-to-many"
+  ) %>%
+  mutate(rel_day = tday - tday0) %>%
+  filter(rel_day >= -250, rel_day <= 30) %>%
+  mutate(ar_ma = ret - vwretd)          # 4a. market-adjusted abnormal return
+
+rq3.mm.fits <- rq3.daily %>%
+  filter(rel_day >= -250, rel_day <= -30, !is.na(ret)) %>%
+  group_by(event_id) %>%
+  filter(n() >= 100) %>%
+  nest() %>%
+  mutate(
+    fit = map(data, ~ lm(ret ~ vwretd, data = .)),
+    alpha = map_dbl(fit, ~ coef(.)[1]),
+    beta = map_dbl(fit, ~ coef(.)[2])
+  ) %>%
+  select(event_id, alpha, beta) %>%
+  ungroup()
+
+rq3.window <- rq3.daily %>%
+  filter(rel_day >= -30, rel_day <= 30) %>%
+  left_join(rq3.mm.fits, by = "event_id") %>%
+  mutate(ar_mm = ret - (alpha + beta * vwretd))
+```
+
+```{r rq3-download-names, eval=FALSE, include=FALSE}
+crsp.names <-
+  wrds %>%
+  tbl(in_schema('crsp','dsenames')) %>%
+  filter(permno %in% !!event.permnos) %>%
+  select(permno, namedt, nameendt, siccd, comnam) %>%
+  collect()
+
+saveRDS(crsp.names, "crsp_names_events.rds")
+```
+
+```{r rq3-spac-flag, include=FALSE}
+crsp.names <- readRDS("crsp_names_events.rds")
+
+spac.flags <- rq3.events %>%
+  select(event_id, permno, file_date) %>%
+  inner_join(crsp.names, by = "permno", relationship = "many-to-many") %>%
+  filter(as.Date(namedt) <= file_date) %>%
+  group_by(event_id) %>%
+  summarise(
+    spac_crsp = as.numeric(any(siccd == 6770 |
+                               grepl("ACQUISITION", toupper(comnam)))),
+    .groups = "drop"
+  )
+
+rq3.events <- rq3.events %>%
+  left_join(spac.flags, by = "event_id") %>%
+  mutate(spac = ifelse(spac == 1 | (!is.na(spac_crsp) & spac_crsp == 1), 1, 0)) %>%
+  select(-spac_crsp)
+```
+
+```{r rq3-car, include=FALSE}
+car.window <- function(data, from, to, ar_var) {
+  data %>%
+    filter(rel_day >= from, rel_day <= to) %>%
+    group_by(event_id) %>%
+    summarise(
+      n_days = sum(!is.na(.data[[ar_var]])),
+      car = sum(.data[[ar_var]], na.rm = TRUE),
+      .groups = "drop"
+    ) %>%
+    filter(n_days == (to - from + 1)) %>%
+    select(event_id, car)
+}
+
+rq3.windows <- data.frame(
+  window = c("[-1, +1]", "[0, +1]", "[-5, +5]", "[-30, -2]", "[+2, +30]"),
+  from = c(-1, 0, -5, -30, 2),
+  to = c(1, 1, 5, -2, 30)
+)
+
+rq3.cars <- bind_rows(
+  map_dfr(seq_len(nrow(rq3.windows)), function(k) {
+    car.window(rq3.window, rq3.windows$from[k], rq3.windows$to[k], "ar_ma") %>%
+      mutate(window = rq3.windows$window[k], model = "Market-adjusted")
+  }),
+  map_dfr(seq_len(nrow(rq3.windows)), function(k) {
+    car.window(rq3.window %>% filter(!is.na(alpha)),
+               rq3.windows$from[k], rq3.windows$to[k], "ar_mm") %>%
+      mutate(window = rq3.windows$window[k], model = "Market model")
+  })
+)
+
+rq3.size <- rq3.daily %>%
+  filter(rel_day <= -2, rel_day >= -10, !is.na(prc), !is.na(shrout)) %>%
+  group_by(event_id) %>%
+  filter(rel_day == max(rel_day)) %>%
+  summarise(mcap = abs(first(prc)) * first(shrout) / 1000, .groups = "drop") %>%
+  filter(mcap > 0) %>%
+  mutate(log_mcap = log(mcap))
+
+rq3.main <- rq3.events %>%
+  inner_join(
+    rq3.cars %>%
+      filter(window == "[-1, +1]", model == "Market-adjusted") %>%
+      select(event_id, car_m1p1 = car),
+    by = "event_id"
+  ) %>%
+  left_join(rq3.size, by = "event_id") %>%
+  mutate(year = as.numeric(format(file_date, "%Y")))
+
+n.rq3.final <- nrow(rq3.main)
+```
+
+```{r rq3-prior-icw, include=FALSE}
+rq3.prior.icw <- rq3.main %>%
+  select(event_id, cik_id, file_date) %>%
+  inner_join(icw.flags, by = "cik_id", relationship = "many-to-many") %>%
+  filter(datadate <= file_date - 90) %>%
+  group_by(event_id) %>%
+  filter(datadate == max(datadate)) %>%
+  summarise(prior_icw = first(ICW), .groups = "drop")
+
+# Firms with no adverse auditor opinion on record are coded 0
+rq3.main <- rq3.main %>%
+  left_join(rq3.prior.icw, by = "event_id") %>%
+  mutate(
+    has_404_opinion = ifelse(is.na(prior_icw), 0, 1),
+    prior_mw = ifelse(!is.na(prior_icw) & prior_icw == 1, 1, 0)
+  )
+```
+
+```{r rq3-helpers, include=FALSE}
+fmt.p <- function(p) ifelse(is.na(p), "",
+                     ifelse(p < 0.001, "<0.001", sprintf("%.3f", p)))
+sig.text <- function(p) {
+  ifelse(p < 0.01, "statistically significant at the 1% level",
+  ifelse(p < 0.05, "statistically significant at the 5% level",
+  ifelse(p < 0.10, "only marginally significant (10% level)",
+         "not statistically different from zero")))
+}
+p.text <- function(p) ifelse(p < 0.001, "p < 0.001", paste0("p = ", sprintf("%.3f", p)))
+n.pct <- function(x) sprintf("%s (%.1f%%)", format(sum(x, na.rm = TRUE), big.mark = ","),
+                             100 * mean(x, na.rm = TRUE))
+safe.t <- function(x) if (length(x) > 2) t.test(x)$p.value else NA_real_
+```
+
+### Sample selection
+
+This sample-selection table shows how the event sample is built, which is based on all formal restatements filed in 2012-2022. Only a minority of restatements are announced in a Form 8-K under Item 4.02; the rest are first disclosed inside a 10-K or 10-Q, where the restatement is mixed with other news. Records for the same company on the same date are combined into one event, and a filing is dropped if the same company already filed within the previous 30 days, since follow-up and amended filings carry little new information. Moreover, each filing is matched to a U.S.-incorporated Compustat firm and to a CRSP stock with returns around the filing date.
+```{r rq3-sample-selection}
+rq3.sample.flow <- data.frame(
+  Stage = c(
+    "Formal restatements filed 2012-2022 (Audit Analytics)",
+    "Disclosed in a Form 8-K (Item 4.02 announcements)",
+    "One event per company and filing date",
+    "After removing follow-up filings within 30 days",
+    "Matched to a U.S.-incorporated Compustat firm",
+    "Matched to a CRSP stock",
+    "With complete daily returns over days -1 to +1"
+  ),
+  Events = c(n.rq3.raw, n.rq3.8k, n.rq3.events, n.rq3.dedup,
+             n.rq3.gvkey, n.rq3.permno, n.rq3.final)
+)
+
+kable(
+  rq3.sample.flow,
+  format = "latex",
+  booktabs = TRUE,
+  linesep = "",
+  position = "H",
+  col.names = c("Sample-selection stage", "Events"),
+  caption = "RQ3: Sample selection",
+  align = c("l", "r"),
+  format.args = list(big.mark = ",")
+)
+```
+
+The largest drop comes from the 8-K step: only (Restatements disclosed in a Form 8-K)/(All formal restatements filed 2012-2022) `r round(100 * n.rq3.8k / n.rq3.raw, 1)`% of the restatement records were announced in an 8-K, which shows that most restatements are disclosed quietly inside periodic reports rather than as a separate non-reliance announcement. The second large drop is the CRSP match, where (Events matched to a U.S.-incorporated Compustat firm)-(Events matched to a CRSP stock) `r format(n.rq3.gvkey - n.rq3.permno, big.mark = ",")` events are lost. These are mainly firms that trade over the counter or have no listed common stock, so they have no daily returns in CRSP. The final sample of `r format(n.rq3.final, big.mark = ",")` events therefore represents exchange-listed firms, and smaller firms, which may react more strongly, are under-represented.
+
+### Sample composition
+
+```{r rq3-event-characteristics}
+rq3.char <- data.frame(
+  Characteristic = c(
+    "Number of events",
+    "Number of distinct firms",
+    "Fraud, N (%)",
+    "SEC investigation, N (%)",
+    "Fraud or SEC investigation, N (%)",
+    "Prior material weakness, N (%)",
+    "SPAC or former SPAC, N (%)",
+    "Filed in 2021, N (%)",
+    "Median length of restated period (years)",
+    "Median market capitalization ($ millions)"
+  ),
+  Value = c(
+    format(nrow(rq3.main), big.mark = ","),
+    format(n_distinct(rq3.main$gvkey), big.mark = ","),
+    n.pct(rq3.main$fraud),
+    n.pct(rq3.main$sec_invest),
+    n.pct(rq3.main$serious),
+    n.pct(rq3.main$prior_mw),
+    n.pct(rq3.main$spac),
+    n.pct(rq3.main$year == 2021),
+    sprintf("%.2f", median(rq3.main$restated_years, na.rm = TRUE)),
+    format(round(median(rq3.main$mcap, na.rm = TRUE), 1), big.mark = ",")
+  )
+)
+
+kable(
+  rq3.char,
+  format = "latex",
+  booktabs = TRUE,
+  linesep = "",
+  position = "H",
+  col.names = c("Characteristic", "Value"),
+  caption = "RQ3: Characteristics of the event sample",
+  align = c("l", "r")
+)
+```
+
+The event-characteristics table shows that serious cases are rare for the sample. Only `r sum(rq3.main$fraud)` events involve fraud and `r sum(rq3.main$sec_invest)` involve an SEC investigation, so they are combined into one "fraud or SEC investigation" indicator for the tests of H3b. `r round(100 * mean(rq3.main$prior_mw), 1)`% of events come from firms whose auditor had already reported a material weakness before the filing. Firms without an auditor opinion on internal control (mainly smaller reporting companies and SPACs, which are exempt) are counted as having no prior material weakness. The typical restatement corrects about one year of results, and the median firm is small, with a market value of about \$`r format(round(median(rq3.main$mcap, na.rm = TRUE)), big.mark = ",")` million.
+
+```{r rq3-events-by-year, fig.cap="RQ3: Item 4.02 non-reliance events by filing year"}
+rq3.year.counts <- rq3.main %>%
+  mutate(type = ifelse(spac == 1, "SPAC or former SPAC", "Other firms")) %>%
+  count(year, type)
+
+ggplot(rq3.year.counts, aes(x = factor(year), y = n, fill = type)) +
+  geom_col() +
+  scale_fill_manual(values = c("Other firms" = "steelblue", "SPAC or former SPAC" = "darkorange")) +
+  labs(x = "Filing year", y = "Number of events", fill = NULL) +
+  theme_bw() +
+  theme(legend.position = "bottom")
+
+yr.other <- rq3.main %>% filter(year <= 2020) %>% count(year)
+n.2021 <- sum(rq3.main$year == 2021)
+spac.share.2021 <- 100 * mean(rq3.main$spac[rq3.main$year == 2021])
+```
+
+From 2012 to 2020, the number of events is pretty stable, between `r min(yr.other$n)` and `r max(yr.other$n)` per year. It then jumps to `r n.2021` in 2021, and `r round(spac.share.2021, 1)`% of the 2021 events come from SPACs or former SPACs. This increase coincides with the SEC staff statement issued on April 12, 2021, which clarified that warrants issued by many SPACs should be classified as liabilities rather than equity (U.S. Securities and Exchange Commission, 2021). Both SPACs and companies that had already merged with a SPAC still had these warrants, so hundreds of them restated at the same time. These restatements were caused by a technical accounting interpretation, not by firm-specific misreporting, so it is expected that there will be a smaller price reactions for them.
+
+## Method
+
+### Abnormal returns
+
+The standard event-study method is used. Day 0 is the first trading day on or after the 8-K filing date. Many 8-Ks are filed after the market closes, so the main window is days -1 to +1, which captures the reaction even if the news reaches prices a day late. Days are counted in trading days, not calendar days.
+
+The abnormal return is the part of a stock's return that is not explained by the overall market:
+
+$$AR_{i,t} = R_{i,t} - R_{m,t}$$
+
+where $R_{i,t}$ is the stock's return and $R_{m,t}$ is the CRSP value-weighted market return. This is the market-adjusted model; it assumes that, without the news, the stock would have moved with the market. The cumulative abnormal return (CAR) adds up the daily abnormal returns over a window:
+
+$$CAR_i[t_1, t_2] = \sum_{t = t_1}^{t_2} AR_{i,t}$$
+
+As a robustness check, the market model is used. For each event, estimate $R_{i,t} = \alpha_i + \beta_i R_{m,t} + \varepsilon_{i,t}$ over trading days -250 to -30 and define the abnormal return as $R_{i,t} - (\hat\alpha_i + \hat\beta_i R_{m,t})$. This lets each stock have its own sensitivity to the market. At least 100 days of returns in the estimation window should be included, so recently listed firms, including many SPACs, drop out of this check.
+
+### Event windows and tests
+
+The CARs are measured over five windows:
+
+* **[-1, +1]:** The main announcement reaction.
+* **[0, +1]:** A tighter announcement window, the same as Palmrose et al. (2004).
+* **[-5, +5]:** A wider window, in case the reaction is spread over several days.
+* **[-30, -2]:** Whether prices were already falling before the filing, for example because of earlier bad news.
+* **[+2, +30]:** Whether prices kept moving after the announcement, which would mean investors did not react fully at first.
+
+An event enters a window only if the stock has a return on every day of that window. For each window, including the mean and median CAR, a t-test of whether the mean differs from zero, the share of events with a negative CAR, and a sign test will all be reported. For the sign test, it only asks whether negative reactions are more common than positive ones, so it is not driven by a few extreme returns.
+
+### Regression model
+
+To test H3b and H3c, each event's three-day CAR on its characteristics is regressed:
+
+$$
+\begin{aligned}
+CAR_i[-1,+1] = {} & \beta_0 + \beta_1 FraudSEC_i + \beta_2 PriorMW_i + \beta_3 SPAC_i \\
+& + \beta_4 \ln(MCap_i) + \beta_5 RestatedYears_i + \text{Year effects} + \varepsilon_i
+\end{aligned}
+$$
+
+* **FraudSEC** equals 1 if the restatement involves fraud or an SEC investigation (H3b, expected negative).
+* **PriorMW** equals 1 if the firm's auditor reported a material weakness for a fiscal year that ended at least 90 days before the filing, since auditor opinions are usually released two to three months after year-end (H3c, expected positive).
+* **SPAC** equals 1 if the firm is or was a SPAC on the filing date. It controls for the 2021 warrant restatements (expected positive).
+* **ln(MCap)** is the log of market value two trading days before the filing. Larger firms are followed more closely, so their news may be less surprising.
+* **RestatedYears** is the length of the restated period, a rough measure of how much history is being corrected.
+
+CAR is measured in percentage points. The CAR, firm size and restated years are capped at the 1st and 99th percentiles to limit the effect of extreme values. Some firms have more than one event, so firm-cluster bootstrap is used: resampling whole firms 300 times and using the spread of the estimates as the standard error. The model is estimated using all events and, as a robustness check, without SPACs and former SPACs.
+
+## Results
+
+### Average market reaction (H3a)
+
+```{r rq3-car-tests}
+rq3.car.tests <- rq3.cars %>%
+  group_by(model, window) %>%
+  summarise(
+    N = n(),
+    Mean = 100 * mean(car),
+    Median = 100 * median(car),
+    t_stat = t.test(car)$statistic,
+    p_value = t.test(car)$p.value,
+    Negative = 100 * mean(car < 0),
+    sign_p = binom.test(sum(car < 0), n(), p = 0.5)$p.value,
+    .groups = "drop"
+  ) %>%
+  mutate(window = factor(window, levels = rq3.windows$window)) %>%
+  arrange(model, window)
+
+car.table <- function(m, cap) {
+  rq3.car.tests %>%
+    filter(model == m) %>%
+    transmute(
+      Window = as.character(window),
+      N = N,
+      Mean = sprintf("%.2f", Mean),
+      Median = sprintf("%.2f", Median),
+      t = sprintf("%.2f", t_stat),
+      p = fmt.p(p_value),
+      Negative = sprintf("%.1f", Negative),
+      Sign = fmt.p(sign_p)
+    ) %>%
+    kable(
+      format = "latex",
+      booktabs = TRUE,
+      linesep = "",
+      position = "H",
+      col.names = c("Window", "N", "Mean (%)", "Median (%)",
+                    "t-stat", "p-value", "Negative (%)", "Sign test p"),
+      caption = cap,
+      align = c("l", rep("r", 7))
+    )
+}
+
+car.table("Market-adjusted",
+          "RQ3: Cumulative abnormal returns, market-adjusted model (main)")
+car.table("Market model",
+          "RQ3: Cumulative abnormal returns, market model (robustness)")
+
+get.test <- function(m, w) rq3.car.tests %>% filter(model == m, window == w)
+main.test <- get.test("Market-adjusted", "[-1, +1]")
+w01.test  <- get.test("Market-adjusted", "[0, +1]")
+w55.test  <- get.test("Market-adjusted", "[-5, +5]")
+pre.test  <- get.test("Market-adjusted", "[-30, -2]")
+post.test <- get.test("Market-adjusted", "[+2, +30]")
+mm.test   <- get.test("Market model", "[-1, +1]")
+mm.pre    <- get.test("Market model", "[-30, -2]")
+mm.post   <- get.test("Market model", "[+2, +30]")
+```
+
+The evidence supports H3a. Over the main window [-1, +1], the average market-adjusted CAR is `r sprintf("%.2f", main.test$Mean)`% (t = `r sprintf("%.2f", main.test$t_stat)`, `r p.text(main.test$p_value)`), and `r sprintf("%.1f", main.test$Negative)`% of events have a negative CAR (sign test `r p.text(main.test$sign_p)`). The market model gives a similar mean of `r sprintf("%.2f", mm.test$Mean)`% (`r sig.text(mm.test$p_value)`), so the result does not depend on how normal returns are defined. In the [0, +1] window the mean is `r sprintf("%.2f", w01.test$Mean)`% (`r sig.text(w01.test$p_value)`), and in the wider [-5, +5] window it is `r sprintf("%.2f", w55.test$Mean)`% (`r sig.text(w55.test$p_value)`).
+
+The median three-day CAR is `r sprintf("%.2f", main.test$Median)`%, `r ifelse(abs(main.test$Median) < 0.5 * abs(main.test$Mean), "less than half the size of the mean", ifelse(abs(main.test$Median) < 0.8 * abs(main.test$Mean), "smaller than the mean", "close to the mean"))`. `r ifelse(abs(main.test$Median) < 0.8 * abs(main.test$Mean), "A typical filing therefore causes only a modest price drop, while a minority of filings cause large losses that pull the average down. Investors do not treat every non-reliance filing as equally bad news.", "The reaction is therefore broad-based rather than driven by a few extreme cases.")`
+
+The reaction is much smaller than the -9% reported by Palmrose et al. (2004) for 1995-1999. There are two possible explanations for this difference. First, after the Sarbanes-Oxley Act in 2002, which aimed to improve reporting accuracy through establishing Public Company Accounting Oversight Board, the restatements will be more likely to correct small, technical errors, so each one carries less bad news. Second, the sample includes many SPAC warrant restatements, which is examined below.
+
+The windows outside the announcement give a mixed picture. Before the filing, the market-adjusted CAR over [-30, -2] is `r sprintf("%.2f", pre.test$Mean)`% (`r sig.text(pre.test$p_value)`), but the market-model estimate is `r sprintf("%.2f", mm.pre$Mean)`% (`r sig.text(mm.pre$p_value)`). The pre-filing decline therefore depends on the benchmark, and it is treated as weak evidence that some bad news, such as an earnings warning or a delayed filing, reached the market before the 8-K. After the filing, the mean CAR over [+2, +30] is `r sprintf("%.2f", post.test$Mean)`% (`r sig.text(post.test$p_value)`), while the median is `r sprintf("%.2f", post.test$Median)`% and `r sprintf("%.1f", post.test$Negative)`% of events are negative (sign test `r p.text(post.test$sign_p)`). On average, prices do not keep falling, which suggests that the market absorbs most of the news within the announcement window.
+
+```{r rq3-car-graph, fig.height=4, fig.cap="RQ3: Average cumulative abnormal return around Item 4.02 filings (market-adjusted, 95\\% confidence bands)"}
+rq3.path <- rq3.window %>%
+  filter(rel_day >= -10, rel_day <= 30, !is.na(ar_ma)) %>%
+  inner_join(rq3.main %>% select(event_id, serious), by = "event_id") %>%
+  arrange(event_id, rel_day) %>%
+  group_by(event_id) %>%
+  mutate(car_path = cumsum(ar_ma)) %>%
+  ungroup()
+
+n.serious <- sum(rq3.main$serious == 1)
+n.other <- sum(rq3.main$serious == 0)
+lab.all <- paste0("All filings (N = ", nrow(rq3.main), ")")
+lab.ser <- paste0("Fraud or SEC investigation (N = ", n.serious, ")")
+lab.oth <- paste0("Other filings (N = ", n.other, ")")
+
+rq3.path.all <- bind_rows(
+  rq3.path %>% mutate(group = ifelse(serious == 1, lab.ser, lab.oth)),
+  rq3.path %>% mutate(group = lab.all)
+) %>%
+  group_by(group, rel_day) %>%
+  summarise(
+    mean_car = 100 * mean(car_path),
+    se = 100 * sd(car_path) / sqrt(n()),
+    .groups = "drop"
+  ) %>%
+  mutate(group = factor(group, levels = c(lab.all, lab.ser, lab.oth)))
+
+ggplot(rq3.path.all, aes(x = rel_day, y = mean_car, colour = group, fill = group)) +
+  geom_hline(yintercept = 0, linetype = "dashed", colour = "grey50") +
+  geom_vline(xintercept = 0, colour = "grey60") +
+  geom_ribbon(aes(ymin = mean_car - 1.96 * se, ymax = mean_car + 1.96 * se),
+              alpha = 0.12, colour = NA) +
+  geom_line(linewidth = 0.9) +
+  scale_colour_manual(values = c("black", "firebrick", "steelblue")) +
+  scale_fill_manual(values = c("black", "firebrick", "steelblue")) +
+  labs(
+    x = "Trading days relative to filing (day 0)",
+    y = "Mean CAR (%)",
+    colour = NULL, fill = NULL
+  ) +
+  theme_bw() +
+  theme(legend.position = "bottom")
+```
+
+The figure shows the average CAR from ten trading days before the filing to thirty days after, starting from zero on day -10. Prices fall sharply around day 0 and then stay roughly flat, which matches the table: most of the reaction happens within the three-day window. The band for fraud and SEC cases is very wide because there are only `r n.serious` such events, so the gap between the two groups should be read with caution.
+
+### Cross-sectional results (H3b and H3c)
+
+To begin with, the average three-day CARs across groups of filings are compared. This simple comparison does not control for other differences between firms, but it shows the raw pattern before the regression.
+
+```{r rq3-group-comparison}
+group.rows <- function(var, label.yes, label.no, comparison) {
+  d <- rq3.main
+  yes <- d$car_m1p1[d[[var]] == 1]
+  no <- d$car_m1p1[d[[var]] == 0]
+  diff.p <- if (length(yes) > 2 & length(no) > 2) t.test(yes, no)$p.value else NA_real_
+  data.frame(
+    Comparison = c(comparison, ""),
+    Group = c(label.yes, label.no),
+    N = c(length(yes), length(no)),
+    Mean = sprintf("%.2f", 100 * c(mean(yes), mean(no))),
+    Median = sprintf("%.2f", 100 * c(median(yes), median(no))),
+    p_zero = fmt.p(c(safe.t(yes), safe.t(no))),
+    p_diff = c(fmt.p(diff.p), "")
+  )
+}
+
+rq3.groups <- bind_rows(
+  group.rows("serious", "Fraud or SEC investigation", "Other filings", "Severity (H3b)"),
+  group.rows("prior_mw", "Prior material weakness", "No prior material weakness", "Prior warning (H3c)"),
+  group.rows("spac", "SPAC or former SPAC", "Other firms", "SPAC warrant wave")
+)
+
+kable(
+  rq3.groups,
+  format = "latex",
+  booktabs = TRUE,
+  linesep = "",
+  position = "H",
+  col.names = c("Comparison", "Group", "N", "Mean (%)", "Median (%)",
+                "p vs 0", "p diff."),
+  caption = "RQ3: Three-day CAR[-1,+1] by type of filing (market-adjusted)",
+  align = c("L{2.4cm}", "L{3.6cm}", rep("r", 5))
+)
+
+grp.mean <- function(var, v) 100 * mean(rq3.main$car_m1p1[rq3.main[[var]] == v])
+grp.diffp <- function(var) {
+  yes <- rq3.main$car_m1p1[rq3.main[[var]] == 1]
+  no <- rq3.main$car_m1p1[rq3.main[[var]] == 0]
+  if (length(yes) > 2 & length(no) > 2) t.test(yes, no)$p.value else NA_real_
+}
+nonspac.test <- rq3.main %>% filter(spac == 0) %>% pull(car_m1p1)
+```
+
+```{r rq3-cross-section-data, include=FALSE}
+cap <- function(x) {
+  lower <- as.numeric(quantile(x, 0.01, na.rm = TRUE))
+  upper <- as.numeric(quantile(x, 0.99, na.rm = TRUE))
+  ifelse(x < lower, lower, ifelse(x > upper, upper, x))
+}
+
+rq3.reg <- rq3.main %>%
+  filter(!is.na(car_m1p1), !is.na(log_mcap), !is.na(restated_years)) %>%
+  mutate(
+    car_pp = 100 * cap(car_m1p1),          # CAR in percentage points
+    log_mcap_w = cap(log_mcap),
+    restated_years_w = cap(restated_years)
+  )
+
+rq3.reg.nonspac <- rq3.reg %>% filter(spac == 0)
+
+rq3.missing <- colSums(is.na(rq3.main %>%
+  select(car_m1p1, log_mcap, restated_years, serious, prior_mw, spac)))
+```
+
+```{r rq3-cross-section-model, include=FALSE}
+rq3.m1 <- lm(
+  car_pp ~ serious + prior_mw + spac + log_mcap_w + restated_years_w +
+    as.factor(year),
+  data = rq3.reg
+)
+
+rq3.m2 <- lm(
+  car_pp ~ serious + prior_mw + log_mcap_w + restated_years_w +
+    as.factor(year),
+  data = rq3.reg.nonspac
+)
+```
+
+```{r rq3-bootstrap, include=FALSE}
+boot.coefs <- function(model, data, terms, B = 300) {
+  set.seed(10)
+  firm.nest <- data %>% group_by(gvkey) %>% nest() %>% ungroup()
+  out <- matrix(NA_real_, nrow = B, ncol = length(terms),
+                dimnames = list(NULL, terms))
+  for (i in 1:B) {
+    pick <- sample(nrow(firm.nest), nrow(firm.nest), replace = TRUE)
+    bdata <- firm.nest[pick, ] %>% unnest(data)
+    out[i, ] <- coef(update(model, data = bdata))[terms]
+  }
+  out
+}
+
+boot.results <- function(model, boot, terms) {
+  broom::tidy(model) %>%
+    filter(term %in% terms) %>%
+    mutate(
+      boot_se = apply(boot, 2, sd, na.rm = TRUE)[term],
+      conf.low = apply(boot, 2, quantile, 0.025, na.rm = TRUE)[term],
+      conf.high = apply(boot, 2, quantile, 0.975, na.rm = TRUE)[term],
+      boot_p = 2 * pnorm(-abs(estimate / boot_se))
+    )
+}
+
+terms.m1 <- c("serious", "prior_mw", "spac", "log_mcap_w", "restated_years_w")
+terms.m2 <- c("serious", "prior_mw", "log_mcap_w", "restated_years_w")
+
+rq3.res1 <- boot.results(rq3.m1, boot.coefs(rq3.m1, rq3.reg, terms.m1), terms.m1)
+rq3.res2 <- boot.results(rq3.m2, boot.coefs(rq3.m2, rq3.reg.nonspac, terms.m2), terms.m2)
+```
+
+```{r rq3-cross-section-table}
+term.labels <- c(
+  serious = "Fraud or SEC investigation",
+  prior_mw = "Prior material weakness",
+  spac = "SPAC or former SPAC",
+  log_mcap_w = "Log market capitalization",
+  restated_years_w = "Restated period (years)"
+)
+
+rq3.coefs <- bind_rows(
+  rq3.res1 %>% mutate(model = "All"),
+  rq3.res2 %>% mutate(model = "NonSPAC")
+) %>%
+  filter(term %in% names(term.labels)) %>%
+  mutate(
+    stars = case_when(
+      boot_p < 0.01 ~ "***",
+      boot_p < 0.05 ~ "**",
+      boot_p < 0.10 ~ "*",
+      TRUE ~ ""
+    ),
+    coef = paste0(sprintf("%.2f", estimate), stars),
+    se = paste0("(", sprintf("%.2f", boot_se), ")")
+  ) %>%
+  select(model, term, coef, se) %>%
+  pivot_longer(c(coef, se), names_to = "row", values_to = "value") %>%
+  pivot_wider(names_from = model, values_from = value, values_fill = "") %>%
+  mutate(term = factor(term, levels = names(term.labels))) %>%
+  arrange(term, row) %>%
+  mutate(Variable = ifelse(row == "coef", term.labels[as.integer(term)], "")) %>%
+  select(Variable, All, NonSPAC)
+
+rq3.bottom <- data.frame(
+  Variable = c("Year fixed effects", "Observations", "R-squared"),
+  All = c("Yes", format(nobs(rq3.m1), big.mark = ","),
+          sprintf("%.3f", summary(rq3.m1)$r.squared)),
+  NonSPAC = c("Yes", format(nobs(rq3.m2), big.mark = ","),
+              sprintf("%.3f", summary(rq3.m2)$r.squared))
+)
+
+bind_rows(rq3.coefs, rq3.bottom) %>%
+  kable(
+    format = "latex",
+    booktabs = TRUE,
+    position = "H",
+    col.names = c("Variable", "(1) All events", "(2) Excluding SPACs and former SPACs"),
+    caption = "RQ3: Determinants of the three-day CAR[-1,+1] (percentage points)",
+    align = c("l", "c", "c"),
+    linesep = c(rep("", nrow(rq3.coefs) - 1), "\\midrule", rep("", 2))
+  )
+
+get.c <- function(res, t) res %>% filter(term == t)
+c.ser <- get.c(rq3.res1, "serious")
+c.mw <- get.c(rq3.res1, "prior_mw")
+c.spac <- get.c(rq3.res1, "spac")
+c.size <- get.c(rq3.res1, "log_mcap_w")
+c.ser2 <- get.c(rq3.res2, "serious")
+c.mw2 <- get.c(rq3.res2, "prior_mw")
+is.sig <- function(r) r$boot_p < 0.05
+dir.word <- function(est) ifelse(est < 0, "more negative", "less negative")
+```
+
+Note: coefficients are in percentage points of CAR. Firm-cluster bootstrap standard errors (300 resamples) are in parentheses; \*, \*\* and \*\*\* denote significance at the 10%, 5% and 1% levels. The intercept is not shown.
+
+**Fraud and SEC investigations (H3b).** In the group comparison, filings involving fraud or an SEC investigation have an average CAR of `r sprintf("%.2f", grp.mean("serious", 1))`%, against `r sprintf("%.2f", grp.mean("serious", 0))`% for other filings (difference `r p.text(grp.diffp("serious"))`). In the regression, holding the other factors constant, their CAR is `r sprintf("%.2f", abs(c.ser$estimate))` percentage points `r dir.word(c.ser$estimate)` (`r p.text(c.ser$boot_p)`). `r ifelse(is.sig(c.ser) & c.ser$estimate < 0, "This supports H3b and matches Hennes, Leone, and Miller (2008): investors punish restatements that suggest deliberate misreporting more heavily, because they raise doubts about management's integrity and about future reports, not just past numbers.", paste0("Therefore,the results do not provide sufficient statistical evidence to support H3b. The point estimate ", ifelse(c.ser$estimate < 0, "has the expected negative sign, ", "does not have the expected sign, "), "but with only ", n.serious, " serious cases the test has little power. Another possible reason is timing: fraud and SEC investigations are often reported in the press, or in earlier filings, before the formal 8-K, so part of the bad news is already in prices on day -1."))`
+
+**Prior material weakness (H3c).** Firms whose auditor had already reported a material weakness have an average CAR of `r sprintf("%.2f", grp.mean("prior_mw", 1))`%, against `r sprintf("%.2f", grp.mean("prior_mw", 0))`% for other firms. The regression coefficient is `r sprintf("%.2f", c.mw$estimate)` percentage points (`r p.text(c.mw$boot_p)`). `r ifelse(is.sig(c.mw) & c.mw$estimate > 0, "This supports H3c: a material weakness disclosure partly warns investors, so the later restatement is less of a surprise. This links back to RQ1, where firms with material weaknesses had larger discretionary accruals; investors appear to price lower reporting quality before the formal non-reliance filing.", "Therefore, there is no clear evidence for H3c. Even for firms that had already disclosed control problems, the 8-K seems to bring new information, because a material weakness tells investors that errors are possible, while the non-reliance filing confirms that an error actually happened and that past numbers were wrong. Together with RQ1, this suggests that weak controls and restatements are related but separate signals.")`
+
+**SPAC warrant restatements.** SPAC filings have an average CAR of `r sprintf("%.2f", grp.mean("spac", 1))`%, against `r sprintf("%.2f", grp.mean("spac", 0))`% for other firms (difference `r p.text(grp.diffp("spac"))`), and the regression coefficient is `r sprintf("%.2f", c.spac$estimate)` percentage points (`r p.text(c.spac$boot_p)`). `r ifelse(c.spac$estimate > 0 & is.sig(c.spac), "As expected, the market reacted less to these restatements, which were caused by an industry-wide change in how warrants are classified rather than by firm-specific errors.", ifelse(c.spac$estimate > 0, "The point estimate suggests a smaller reaction for SPACs, as expected for restatements caused by an industry-wide change in how warrants are classified, but the difference is not statistically significant.", "In the raw comparison, SPACs and former SPACs fall less than other firms, as expected for restatements caused by an industry-wide change in how warrants are classified, but the difference is not statistically significant (p = 0.111). In the regression, the SPAC coefficient is small and insignificant. One reason is that SPAC events are concentrated in 2021 and 2022, so the year effects already capture much of the SPAC difference."))` Without SPACs, the average three-day CAR is `r sprintf("%.2f", 100 * mean(nonspac.test))`% (`r p.text(safe.t(nonspac.test))`), so H3a holds for ordinary operating companies as well.
+
+**Robustness and controls.** Column (2) re-estimates the model without SPACs and former SPACs. The coefficient on fraud or SEC investigation is `r sprintf("%.2f", c.ser2$estimate)` and on prior material weakness `r sprintf("%.2f", c.mw2$estimate)`, `r ifelse(sign(c.ser2$estimate) == sign(c.ser$estimate) & is.sig(c.ser2) == is.sig(c.ser) & sign(c.mw2$estimate) == sign(c.mw$estimate) & is.sig(c.mw2) == is.sig(c.mw), "so the conclusions above do not depend on the SPAC wave.", "so some conclusions change when SPACs are removed, and the results for ordinary operating companies should be read from column (2).")` The firm-size coefficient is `r sprintf("%.2f", c.size$estimate)` percentage points per unit of log market value (`r p.text(c.size$boot_p)`). The low R-squared is normal for announcement-return regressions: most of the variation in three-day returns comes from details of each restatement that our variables do not capture, such as the size of the earnings correction.
+
+These regressions show which filings go together with larger price drops. They do not prove that these features cause the reaction, because firms with fraud or control problems may also differ in ways that are not observed.
+
+### Summary
+
+In summary, Item 4.02 non-reliance filings are generally bad news for shareholders. The mean three-day abnormal return is `r sprintf("%.2f", main.test$Mean)`% and the median is `r sprintf("%.2f", main.test$Median)`%, and the result is the same under the market model. Most of the reaction happens within the three days around the filing, with no reliable drift afterwards, which suggests that the market absorbs the news quickly. The reaction is smaller than in the 1990s studies, and it varies widely across filings. `r ifelse(is.sig(c.ser) & c.ser$estimate < 0, "Filings involving fraud or an SEC investigation are punished much more", "The analysis could not show that fraud or SEC cases are punished more, mainly because there are few such cases")`, and `r ifelse(is.sig(c.mw) & c.mw$estimate > 0, "a prior material weakness softens the reaction, consistent with investors being warned in advance.", "a prior material weakness does not clearly soften the reaction, so the 8-K still brings new information.")` The reaction does not differ significantly for fraud or SEC cases (H3b) or for firms with a prior material weakness (H3c). SPAC and former SPAC filings, which make up 40.9% of the 2021 events, show smaller raw reactions, consistent with their technical nature, but the difference is not significant. The results suggest that investors interpret formal non-reliance filings as negative signals about both firm value and the credibility of financial reporting.
+
+## Limitations
+
+Regarding the sample, it covers only firms with CRSP daily returns, which leaves out many small, thinly traded companies. Also, for the market-adjusted model, it assumes every stock moves one-for-one with the market; the market-model check reduces but does not remove this concern. For the 8-K date, it may not be the first time the news became public, and other news released on the same day, such as an earnings announcement may then affect the reaction. Moreover, Audit Analytics records few fraud cases, which limits the power of the H3b test. For the SPACs, they are identified from industry codes and company names, so a few firms may be misclassified.
+
+## Use of R
+
+### Cleaning and matching the filings
+
+We loaded the restatement records with readRDS() and kept the formal restatements with filter() and grepl(). rename() with any_of() shortens the SEC investigation variable and skips the rename without an error if the column is absent. When every record of a company-date is missing, max() returns -Inf, so is.infinite() with ifelse() sets these flags to 0.
+
+Events are matched to firms and stocks with inner_join(), which keeps only rows found in both tables. The link table is joined with relationship = "many-to-many". We use this option because one firm can have several link records (different stocks or periods) and one firm can also have several events, so a row on each side can match several rows on the other side. filter() then keeps only the link valid on the filing date. The same option is used when daily returns are joined to events.
+
+### Downloading returns and finding day 0
+
+Daily returns, the market index and stock names were downloaded with tbl(), in_schema() and collect(). tbl() with in_schema() points to a WRDS table, filter() and select() run inside the database so that only needed rows are downloaded, and collect() brings the result into R. saveRDS() stores the results so the download is not repeated.
+
+A filing date is not always a trading day, so we use findInterval() to find the first trading day on or after it. findInterval(x, v) counts the values in the sorted vector v that are less than or equal to x. We give it the day before the filing and the list of trading days, so the count ends on the last trading day before the filing, and adding 1 gives the first trading day on or after it. For a Saturday filing, the count ends on Friday and the +1 points to Monday. This position is day 0, so all windows are counted in trading days.
+
+### Abnormal returns and CARs
+
+The market-adjusted abnormal return is the stock's return minus the market return, calculated with mutate(). For the market model, group_by() and nest() make one data frame per event, filter() with n() keeps events with at least 100 return days between -250 and -30, and map() runs lm() for each event. map_dbl() with coef() extracts the intercept and slope, which give the normal return.
+
+The function car.window() adds up the abnormal returns of one window with sum() and keeps an event only if every day has a return. seq_len(nrow(rq3.windows)) creates the numbers 1 to 5, one for each window, and map_dfr() runs car.window() once per number and stacks the results into one data frame. It is run for both benchmarks, and bind_rows() puts the two sets together, so the same code produces every row of Tables 16 and 17.
+
+### Event characteristics
+
+The fraud/SEC indicator uses ifelse(). The prior material weakness indicator keeps the latest auditor assessment that ended at least 90 days before the filing, using filter(), group_by() and max(), and left_join() adds it to the events. Events with no adverse opinion on record are coded 0 instead of NA, otherwise lm() would drop them. The SPAC flag uses the CRSP names file: filter() keeps the names that existed on or before the filing date, toupper() makes the name search case-insensitive, and any() flags an event if any past name has SIC code 6770 or "ACQUISITION" in it. Firm size is calculated with abs() and log(), where abs() is needed because CRSP stores some prices as negative bid-ask averages.
+
+### Tests and regressions
+
+t.test() tests whether the mean CAR is zero, and pull() extracts the CARs of non-SPAC firms as a vector for the test. binom.test(sum(car < 0), n(), p = 0.5) runs the sign test: it asks whether the share of negative CARs differs from 50%, which is what we would expect if negative and positive reactions were equally likely. We use it because it does not depend on a few extreme returns. colSums(is.na(...)) adds up the TRUE values of is.na() in each column, which shows how many events are lost for each variable.
+
+For the regression, cap() uses quantile() and ifelse() to cap the CAR, firm size and restated years at the 1st and 99th percentiles. lm() regresses the three-day CAR on the event characteristics, with as.factor(year) adding year effects.
+
+Some firms have more than one event, so we also ran a firm-cluster bootstrap. In boot.coefs(), nest() by gvkey makes one row per firm, and matrix() creates an empty table with 300 rows and one column per coefficient. A for loop uses sample() to draw firms with replacement, unnest() to rebuild the data, update() to re-fit the model, and coef() to store the coefficients. In boot.results(), apply(boot, 2, sd) applies sd() to each column (the 2 means columns), giving one standard error per coefficient. In the same way, apply(boot, 2, quantile, 0.025) and apply(boot, 2, quantile, 0.975) give the 95% interval. The p-value uses pnorm(): the estimate divided by its bootstrap standard error gives z, and pnorm(-abs(z)) is the probability in one tail of the normal distribution beyond that z. Multiplying by 2 includes both tails, which gives a two-sided p-value. For example, -1.21 with a standard error of 1.62 gives z = -0.75 and p of about 0.46. broom::tidy() puts the regression coefficients in a table.
+
+### Tables and figures
+
+transmute() creates the final columns of the CAR table. Figure 6 uses cumsum() by event to keep a running total of daily abnormal returns, so the value on day t is the CAR up to day t. geom_line() draws the average, and geom_ribbon() shades the 95% band between mean - 1.96 * se and mean + 1.96 * se.
+\newpage
+
+# Overall Conclusion
+
+This study explores the implications of companies' failure to report finances reliably, especially when their internal controls have serious weaknesses and when they have to restate their financial statements. Using samples of U.S. firms from 2012 to 2022, we find that serious weaknesses in controls are a big risk to how clearly the market can read a firm's reports, while the impact of having to restate financial statements is less clear.
+
+For RQ1 (Earnings Management), we find strong evidence that firms with material weaknesses exhibit significantly larger absolute discretionary accruals, indicating poorer reporting quality. While restated periods also show higher accruals, this effect is much weaker: its bootstrap interval includes zero once material weaknesses are added, and it is significant only when ROA is controlled for.
+
+For RQ2 (Analyst Forecasts), this trend continues. ICMWs are linked to significantly larger analyst forecast errors, showing that weak internal controls make it harder for analysts to predict earnings accurately. However, forecast dispersion is not significantly higher for these firms once repeated firm observations are accounted for. Again, historical restatements have a much weaker effect, which becomes statistically insignificant once firm-level fixed effects are included.
+
+For RQ3 (Market Reactions), our results indicate that investors react negatively around the announcement of non-reliance filings (Form 8-K Item 4.02). This reflects the market's loss of confidence in the firm's previously reported financials.
+
+Our results suggest that persistent structural flaws (ICMWs) are linked to more lasting reporting problems than corrections to prior period errors via restatements. This highlights the need for companies to address material weaknesses. The restoration of reliable internal controls is not merely a compliance exercise but may be necessary to reduce frictions in capital markets, since it can improve forecast accuracy and restore confidence among investors.
+
+\newpage
+
+# References {-}
+
+Doyle, J. T., Ge, W., & McVay, S. E. (2007). Accruals quality and internal control over financial reporting. The Accounting Review, 82(5), 1141-1170. https://doi.org/10.2308/accr.2007.82.5.1141
+
+Hennes, K. M., Leone, A. J., & Miller, B. P. (2008). The importance of distinguishing errors from irregularities in restatement research: The case of restatements and CEO/CFO turnover. The Accounting Review, 83(6), 1487-1519. https://doi.org/10.2308/accr.2008.83.6.1487
+
+Kothari, S. P., Leone, A. J., & Wasley, C. E. (2005). Performance matched discretionary accrual measures. Journal of Accounting and Economics, 39(1), 163-197. https://doi.org/10.1016/j.jacceco.2004.11.002
+
+Palmrose, Z.-V., Richardson, V. J., & Scholz, S. (2004). Determinants of market reactions to restatement announcements. Journal of Accounting and Economics, 37(1), 59-89. https://doi.org/10.1016/j.jacceco.2003.06.003
+
+Petersen, M. A. (2009). Estimating standard errors in finance panel data sets: Comparing approaches. The Review of Financial Studies, 22(1), 435-480. https://doi.org/10.1093/rfs/hhn053
+
+U.S. Securities and Exchange Commission. (2021, April 12). Staff statement on accounting and reporting considerations for warrants issued by special purpose acquisition companies ("SPACs"). https://www.sec.gov/news/public-statement/accounting-reporting-warrants-issued-spacs
+
+U.S. Securities and Exchange Commission. (2026, October 21). Exchange Act Form 8-K. https://www.sec.gov/rules-regulations/staff-guidance/corporation-finance-interpretations-cfis/exchange-act-form-8-k
