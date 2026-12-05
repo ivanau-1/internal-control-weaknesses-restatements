@@ -1,9 +1,9 @@
 ---
 output:
-  pdf_document:
-    number_sections: true
   html_document:
     df_print: paged
+  pdf_document:
+    number_sections: true
 header-includes: |
   ```{=latex}
   \usepackage{booktabs}
@@ -293,7 +293,7 @@ A material weakness means that a firm has deficient control in preventing or det
 
 ### Compustat firm-year dataset
 
-To prepare the firm-year dataset,We kept only firms incorporated in the United States, based on the country code in the Compustat company file. Also, we removed duplicate firm-year observations from Compustat by identifying multiple records with the same GVKEY and fiscal year. For example, some firm-years appeared more than once, and they had different financial information. In most cases, one of them contained numerous missing values. When dealing with the duplicates, we kept the record that contained positive total assets and removed the others( We are keeping that because Observations with positive total assets generally included the accounting variables required for the analysis). We then merged the Compustat data with the company dataset using GVKEY, so that each firm-year observation contained both financial statement information and company identifiers. Afterwards, variables including firm size, return on assets (ROA), leverage, and total accruals were created for further analysis.
+To prepare the firm-year dataset, we kept only firms incorporated in the United States, based on the country code in the Compustat company file. Also, we removed duplicate firm-year observations from Compustat by identifying multiple records with the same GVKEY and fiscal year. For example, some firm-years appeared more than once, and they had different financial information. In most cases, one of them contained numerous missing values. When dealing with the duplicates, we kept the record that contained positive total assets and removed the others( We are keeping that because Observations with positive total assets generally included the accounting variables required for the analysis). We then merged the Compustat data with the company dataset using GVKEY, so that each firm-year observation contained both financial statement information and company identifiers. Afterwards, variables including firm size, return on assets (ROA), leverage, and total accruals were created for further analysis.
 
 Firm size was measured as:
 
@@ -755,7 +755,6 @@ rq1.sample.flow <- data.frame(
 
 kable(
   rq1.sample.flow,
-  format = "latex",
   booktabs = TRUE,
   linesep = "",
   position = "H",
@@ -785,7 +784,6 @@ rq1.group.counts <- rq1.model.data %>%
 
 kable(
   rq1.group.counts,
-  format = "latex",
   booktabs = TRUE,
   linesep = "",
   position = "H",
@@ -839,7 +837,6 @@ rq1.control.cutoffs <- data.frame(
 
 kable(
   rq1.control.cutoffs,
-  format = "latex",
   booktabs = TRUE,
   linesep = "",
   position = "H",
@@ -1016,7 +1013,6 @@ rq1.descriptives <- rq1.model.data %>%
 
 kable(
   rq1.descriptives,
-  format = "latex",
   booktabs = TRUE,
   linesep = "",
   position = "H",
@@ -1048,7 +1044,6 @@ rq1.group.accruals <- rq1.model.data %>%
 
 kable(
   rq1.group.accruals,
-  format = "latex",
   booktabs = TRUE,
   linesep = "",
   position = "H",
@@ -1114,7 +1109,6 @@ rq1.bottom <- data.frame(
 
 bind_rows(rq1.coefs, rq1.bottom) %>%
   kable(
-    format = "latex",
     booktabs = TRUE,
     position = "H",
     col.names = c("Variable", "(1) Material weakness", "(2) Restatement",
@@ -1134,7 +1128,6 @@ The following table collects the reporting-indicator estimates across the three 
 ```{r rq1-bootstrap-table}
 kable(
   rq1.boot.tests,
-  format = "latex",
   booktabs = TRUE,
   linesep = "",
   position = "H",
@@ -1198,7 +1191,7 @@ ggplot(
   theme_bw()
 ```
 
-From the graph ,each estimate is divided by the sample average of the outcome (0.0701) and shown as a percentage. Petersen (2009) shows that ordinary standard errors are too small when the same firms are observed over several years. Thus, we resample whole firms with replacement, because our 17,480 firm-years come from 3,130 firms.
+From the graph, each estimate is divided by the sample average of the outcome (0.0701) and shown as a percentage. Petersen (2009) shows that ordinary standard errors are too small when the same firms are observed over several years. Thus, we resample whole firms with replacement, because our 17,480 firm-years come from 3,130 firms.
 
 ### Interpretation
 
@@ -1238,7 +1231,6 @@ rq1.robustness <- bind_rows(
 
 kable(
   rq1.robustness,
-  format = "latex",
   booktabs = TRUE,
   linesep = "",
   position = "H",
@@ -1480,7 +1472,6 @@ table1_df <- tibble(
 
 kable(
   table1_df,
-  format = "latex",
   booktabs = TRUE,
   linesep = "",
   position = "H",
@@ -1579,7 +1570,6 @@ var_table_panels <- bind_rows(
 
 kable(
   var_table_panels,
-  format = "latex",
   booktabs = TRUE,
   position = "H",
   col.names = c("Variable", "Symbol", "Definition and measurement", "Source"),
@@ -1696,7 +1686,6 @@ table3_final <- table3_base[match(vars_to_keep, table3_base$Variable), ] %>%
 
 kable(
   table3_final,
-  format = "latex",
   booktabs = TRUE,
   linesep = "",
   position = "H",
@@ -1890,7 +1879,6 @@ table4_bottom <- data.frame(
 
 bind_rows(table4_coefs, table4_bottom) %>%
   kable(
-    format = "latex",
     booktabs = TRUE,
     position = "H",
     col.names = c("Variable", "(1) ICMW", "(2) Restate", "(3) Joint", "(4) Joint (Firm FE)"),
@@ -2019,7 +2007,6 @@ table5_bottom <- data.frame(
 
 bind_rows(table5_coefs, table5_bottom) %>%
   kable(
-    format = "latex",
     booktabs = TRUE,
     position = "H",
     col.names = c("Variable", "(1) ICMW", "(2) Restate", "(3) Joint", "(4) Joint (Firm FE)"),
@@ -2052,7 +2039,7 @@ Before computing summary statistics and plots, df_q2 creates defect (icmw == 1 |
 For both fe and disp, we fit four linear models with lm(): three with factor(sic_code) and factor(fyear) (ICMW alone, RESTATE alone, and both jointly) and a fourth joint model replacing industry fixed effects with firm fixed effects (factor(gvkey)). In the bootstrap chunks (eval=FALSE), df_q2 is nested by gvkey (rq2.firm.nest), resampled 300 times with bootstraps(300) after set.seed(10), re-estimated on each analysis(.) split via update() and map(), and summarized by taking sd(estimate) as boot_se, which is then saved to and loaded from .rds files (rq2_fe_boot_se.rds and rq2_disp_boot_se.rds). In the results chunks, significance stars and p-value labels for Models (1) to (3) are assigned using t-ratio cutoffs (1.645, 1.960, and 2.576 times boot_se), whereas Model (4) uses std.error and p.value from tidy() because firm fixed effects make 300 bootstrap re-fits slow.
 
 ### Tables and inline text
-All RQ2 tables are formatted for LaTeX PDF output via kable(..., format = "latex", booktabs = TRUE), combining coefficient/standard-error rows (pivot_longer() and pivot_wider()) with a bottom summary block of fixed effects, observation counts, and R-squared. Key numbers and significance statements in the forecast error and dispersion narratives are inserted dynamically using inline R expressions (r ...) referencing fe.res, disp.res, and nrow(df_q2)so the prose stays aligned with the tables.
+All RQ2 tables are produced with kable(), combining coefficient/standard-error rows (pivot_longer() and pivot_wider()) with a bottom summary block of fixed effects, observation counts, and R-squared. Key numbers and significance statements in the forecast error and dispersion narratives are inserted dynamically using inline R expressions (r ...) referencing fe.res, disp.res, and nrow(df_q2), so the prose stays aligned with the tables.
 
 \newpage
 
@@ -2402,7 +2389,6 @@ rq3.sample.flow <- data.frame(
 
 kable(
   rq3.sample.flow,
-  format = "latex",
   booktabs = TRUE,
   linesep = "",
   position = "H",
@@ -2447,7 +2433,6 @@ rq3.char <- data.frame(
 
 kable(
   rq3.char,
-  format = "latex",
   booktabs = TRUE,
   linesep = "",
   position = "H",
@@ -2559,7 +2544,6 @@ car.table <- function(m, cap) {
       Sign = fmt.p(sign_p)
     ) %>%
     kable(
-      format = "latex",
       booktabs = TRUE,
       linesep = "",
       position = "H",
@@ -2669,7 +2653,6 @@ rq3.groups <- bind_rows(
 
 kable(
   rq3.groups,
-  format = "latex",
   booktabs = TRUE,
   linesep = "",
   position = "H",
@@ -2797,7 +2780,6 @@ rq3.bottom <- data.frame(
 
 bind_rows(rq3.coefs, rq3.bottom) %>%
   kable(
-    format = "latex",
     booktabs = TRUE,
     position = "H",
     col.names = c("Variable", "(1) All events", "(2) Excluding SPACs and former SPACs"),
